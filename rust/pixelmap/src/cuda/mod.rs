@@ -28,11 +28,21 @@ pub(crate) use matcher::match_seeds;
 pub(crate) use solver::solve_pair;
 pub(crate) use steps::{next_seeds, DeviceMap, DeviceSeeds, NextStep};
 
+/// The oldest CUDA version, as `cuDriverGetVersion` reports it, whose driver
+/// [`Gpu::new`] accepts. The PTX alone would load from CUDA 11.0 on, but the solver's
+/// graphs use `cuGraphAddKernelNode_v2` and `cuGraphExecKernelNodeSetParams_v2`, which
+/// drivers have from CUDA 12.0 on.
+const MIN_DRIVER: i32 = 12000;
+
 /// The kernels, built from `kernels/*.cu` by `tools/build-ptx.sh`. The driver compiles
 /// them for the device when [`Gpu::new`] loads them.
 const PTX: &str = include_str!("ptx/pixelmap.ptx");
 
 /// A CUDA device the pipeline can run on.
+///
+/// Needs an NVIDIA GPU of compute capability 7.5 (Turing) or newer and a driver for
+/// CUDA 12.0 or newer, on Linux, Windows or WSL2. No CUDA toolkit or runtime is needed,
+/// to build or to run: the driver compiles the kernels for the device.
 ///
 /// Cheap to clone: clones share the one context. Pass it to
 /// [`Builder::gpu`](crate::Builder::gpu).
@@ -157,7 +167,8 @@ impl Gpu {
     /// Opens the first CUDA device.
     ///
     /// # Errors
-    /// [`Error::Gpu`] if the CUDA driver is not installed, there is no device, or it
+    /// [`Error::Gpu`] if the CUDA driver is not installed or is older than CUDA 12.0,
+    /// there is no device, it is older than compute capability 7.5 (Turing), or it
     /// cannot be initialized.
     pub fn new() -> Result<Gpu, Error> {
         Gpu::with_ordinal(0)
@@ -174,6 +185,23 @@ impl Gpu {
         if !unsafe { cudarc::driver::sys::is_culib_present() } {
             return Err(gpu_error("the CUDA driver library is not installed"));
         }
+        // cudarc also panics when it first calls a function the driver lacks, which an
+        // older driver would only show mid-run; see `MIN_DRIVER`.
+        let mut version = 0;
+        // SAFETY: writes one int; needs no initialized driver.
+        unsafe { cudarc::driver::sys::cuDriverGetVersion(&mut version) }
+            .result()
+            .map_err(driver_error)?;
+        if version < MIN_DRIVER {
+            return Err(gpu_error(format!(
+                "the CUDA driver supports CUDA {}.{}; pixelmap needs {}.{} or newer \
+                 (driver 525.60 or newer on Linux, 527.41 on Windows)",
+                version / 1000,
+                version % 1000 / 10,
+                MIN_DRIVER / 1000,
+                MIN_DRIVER % 1000 / 10,
+            )));
+        }
         let count = CudaContext::device_count().map_err(driver_error)?;
         if ordinal >= count.max(0) as usize {
             return Err(gpu_error(format!(
@@ -186,7 +214,8 @@ impl Gpu {
             .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
             .map_err(driver_error)?
             .max(1) as u32;
-        // Fails on a driver too old for the PTX's ISA version; see tools/build-ptx.sh.
+        // Fails on a device older than the PTX's target, compute capability 7.5; see
+        // tools/build-ptx.sh.
         let kernels = Kernels::load(&ctx)
             .map_err(|e| gpu_error(format!("could not load the kernels: {e}")))?;
         Ok(Gpu {

@@ -4,7 +4,7 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.5.0 - 2026-12-12
 
 ### Added
 
@@ -16,7 +16,9 @@ All notable changes to this crate are documented here. The format follows
   device, `Gpu::new` returns the new `Error::Gpu`. GPU mappings are deterministic per
   seed and as good as the CPU's, but not identical to them, since the GPU settles ties
   between equally scoring candidates differently. The feature needs Rust 1.88; the
-  default build stays at 1.80.
+  default build stays at 1.80. It needs a GPU of compute capability 7.5 (Turing) or
+  newer and a driver for CUDA 12.0 or newer; `Gpu::new` returns `Error::Gpu` on an
+  older one.
 - `PhotoCache` and `Builder::photo_cache`: runs sharing photos share the working-resolution
   copies too, so each photo is scaled to each width once, and on a GPU uploaded once.
   That takes about a fifth off each pair on a GPU, and a little on the CPU. Mappings are

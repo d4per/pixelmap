@@ -171,8 +171,10 @@ AVX2 host, at the cost of a binary that will not run on older hardware.
 
 ## Running on a GPU
 
-With the `cuda` feature, the feature matching and the solver run on an NVIDIA GPU
-(compute capability 7.5, Turing, or newer):
+With the `cuda` feature, the feature matching and the solver run on an NVIDIA GPU of
+compute capability 7.5 (Turing: GTX 16xx, RTX 20xx, T4) or newer, with a driver for
+CUDA 12.0 or newer (525.60 or newer on Linux, 527.41 on Windows), on Linux, Windows or
+WSL2:
 
 ```rust,ignore
 let gpu = pixelmap::Gpu::new()?; // the first CUDA device
@@ -184,7 +186,8 @@ let mapping = Correspondence::builder()
 
 The kernels ship with the crate as PTX and the CUDA driver is loaded at run time, so
 building needs no CUDA toolkit, and on a machine without a driver or a device `Gpu::new`
-returns `Error::Gpu` rather than failing to start. Opening a device takes most of a
+returns `Error::Gpu` rather than failing to start, as it does for a driver or device
+older than the above. Opening a device takes most of a
 second; a `Gpu` is cheap to clone and keeps its context, so open one and pass it to every
 run. Everything between the solves of a run stays on the device too: the maps one step
 ends with become the next step's seeds there.

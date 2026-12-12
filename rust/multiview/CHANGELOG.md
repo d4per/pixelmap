@@ -4,7 +4,7 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.3.0 - 2026-12-12
 
 ### Added
 
@@ -12,9 +12,14 @@ All notable changes to this crate are documented here. The format follows
   pair; see pixelmap's `Builder::gpu`. On a device, two pairs are mapped at a time, and
   the pairs share the scaled photos through a `pixelmap::PhotoCache`; the events and the
   model are the same as mapping them one by one. Five 12 MP photos at `High` took 78 s
-  on the CPU and 18 s on a GTX 1660 Ti, the pairs 47 s and 6 s of that. The model differs from the CPU's, as the pair mappings do,
-  but is as good: over five seeds the GPU placed every view each time on a set where the
-  CPU's registration was borderline.
+  on the CPU and 18 s on a GTX 1660 Ti, the pairs 47 s and 6 s of that. The model
+  differs from the CPU's, as the pair mappings do, but is as good: over five seeds the
+  GPU placed every view each time on a set where the CPU's registration was borderline.
+
+### Changed
+
+- Depends on pixelmap 0.5, which the crate re-exports as `pixelmap_multiview::pixelmap`
+  and whose types appear in its API. On the CPU every model is as before.
 
 ## 0.2.0 - 2026-11-22
 

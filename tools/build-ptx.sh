@@ -18,7 +18,9 @@
 # knows, even when every instruction in it is decades old. So the `.version` line is
 # lowered to PTX_ISA, and ptxas then assembles the lowered file to prove that every
 # instruction in it really exists in that ISA. Raise PTX_ISA only when ptxas says so; it
-# sets the oldest driver that can run the kernels (7.0 is CUDA 11.0, driver 450).
+# sets the oldest driver that can load the kernels (7.0 is CUDA 11.0, driver 450). The
+# crate itself needs a CUDA 12.0 driver for its graph calls (`MIN_DRIVER` in
+# src/cuda/mod.rs), so PTX_ISA can rise to 8.0 without raising the requirement.
 # `.pragma "used_bytes_mask"` lines are dropped too: they are only a hint to the
 # assembler about which bytes of a parameter load are used, and they need ISA 8.3.
 set -euo pipefail

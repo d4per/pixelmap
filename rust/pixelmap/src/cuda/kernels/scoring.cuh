@@ -55,11 +55,14 @@ __device__ __forceinline__ void acc_add(Acc& a, uint32_t w1, uint32_t w2) {
 }
 
 // The lanes of this lane's group of `G`: `G` consecutive lanes, `G` a power of two up
-// to 32, aligned to `G`.
+// to 32, aligned to `G`. (`if constexpr`: the shift would overflow for G = 32.)
 template <int G>
 __device__ __forceinline__ uint32_t group_mask() {
-    if (G == 32) return FULL_MASK;
-    return ((1u << G) - 1u) << ((threadIdx.x & 31) & ~(uint32_t)(G - 1));
+    if constexpr (G == 32) {
+        return FULL_MASK;
+    } else {
+        return ((1u << G) - 1u) << ((threadIdx.x & 31) & ~(uint32_t)(G - 1));
+    }
 }
 
 // The sum over the group of `mask`, in every lane of it. The xor partners of a lane all
