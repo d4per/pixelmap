@@ -1,10 +1,14 @@
 //! The solver on the device: `CorrespondenceMappingAlgorithm`'s relaxation as passes of
 //! the kernels in `kernels/solver.cuh`, with the grid and the queue resident on the GPU.
 //!
-//! The host only launches. Each pass is three kernels that take the queue length from
+//! The host only launches. Each pass is two kernels that take the queue length from
 //! device memory, so passes queue up back to back without the host looking at them; it
 //! reads the length only once per [`CHUNK`] passes, to learn when the queue has run dry.
 //! The passes launched past that point find an empty queue and do nothing.
+//!
+//! The passes after the first are launched a chunk at a time, as a CUDA graph captured
+//! once per solver: a small pass takes the device a few microseconds, less than the host
+//! needs to launch one kernel, so launched one by one they left it idle most of the time.
 //!
 //! The forward and the backward solve of a step run side by side, each on its own stream.
 
@@ -17,16 +21,24 @@ use crate::photo::Photo;
 use crate::pixelmap_processor::{Seeds, SolveJob};
 use crate::Error;
 use cudarc::driver::{
-    CudaSlice, CudaStream, DevicePtr, DeviceRepr, DriverError, LaunchConfig, PushKernelArg,
+    result, sys, CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr, DriverError,
+    LaunchConfig, PushKernelArg,
 };
+use std::ffi::c_void;
+use std::ptr;
 use std::sync::Arc;
 
-/// Passes launched between two looks at the queue length. A look costs a round trip, and
-/// the passes launched past the end cost three empty kernels each.
+/// Passes launched between two looks at the queue length, as one graph. A look costs a
+/// round trip, and the passes launched past the end cost two empty kernels each. Even, so
+/// that every chunk after the first pass starts on the same parity.
 const CHUNK: usize = 8;
+const _: () = assert!(CHUNK % 2 == 0);
 
 /// Words per transform in device memory: `struct Tf` of `solver.cuh`.
 const TF_WORDS: usize = 8;
+
+/// The words of `counters` in `struct State`.
+const COUNTERS: usize = 5;
 
 /// The result of one solve: its map, and how many comparisons it made.
 pub(crate) struct Solved {
@@ -66,9 +78,7 @@ fn run_together(solvers: &mut [&mut GpuSolver]) -> Result<(), DriverError> {
         let mut running = false;
         for s in solvers.iter_mut().filter(|s| !s.done) {
             running = true;
-            for _ in 0..CHUNK {
-                s.launch_pass()?;
-            }
+            s.launch_chunk()?;
             s.copy_queue_len(chunk % 2)?;
         }
         if !running {
@@ -105,20 +115,19 @@ struct StateArg {
     cell_size: i32,
     tile_cells: i32,
     tiles_w: i32,
-    _pad: i32,
+    group_from: i32,
+    seed: u64,
     cells: u64,
     score: u64,
-    start_score: u64,
     best_key: u64,
     rej_key: u64,
     seen_acc: u64,
     seen_rej: u64,
-    parents: u64,
+    parents: [u64; 2],
     seeds: u64,
     entry_key: u64,
     entry_cell: u64,
     entry_shift: u64,
-    improved: u64,
     counters: u64,
     comparisons: u64,
     tile_count: u64,
@@ -127,25 +136,48 @@ struct StateArg {
 }
 
 // SAFETY: plain old data with the C layout of `struct State`: the 32-byte `Images`, the
-// 16-byte `Disc`, six ints, then eighteen device pointers, 216 bytes in all.
+// 16-byte `Disc`, six ints, the seed, then seventeen device pointers, 216 bytes in all.
 unsafe impl DeviceRepr for StateArg {}
 const _: () = assert!(std::mem::size_of::<StateArg>() == 216);
+
+/// `SCORE_GROUP` of `solver.cuh`: the lanes per candidate of `solve_score` on a long
+/// queue.
+const SCORE_GROUP: u32 = 8;
+
+/// The launch of `solve_score`: enough warps to fill every multiprocessor of a device
+/// with `sms` of them; a longer queue is strided.
+fn score_config(sms: u32) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (8 * sms, 1, 1),
+        block_dim: (128, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+/// The shortest queue `solve_score` scores by groups of [`SCORE_GROUP`] lanes rather than
+/// by whole warps (see `State::group_from` in `solver.cuh`): one that has an entry for
+/// every group of `config`'s threads. A shorter one leaves lanes idle either way, and
+/// whole warps get it done sooner; from there, the smaller groups waste fewer lanes. On a
+/// GTX 1660 Ti, groups of 8 from there took 18% off `solve_score` at High and Ultra,
+/// where groups of 8 throughout gained less, and groups of 4 or 16 less still.
+fn group_from(config: &LaunchConfig) -> i32 {
+    (config.grid_dim.0 * config.block_dim.0 / SCORE_GROUP) as i32
+}
 
 /// The device memory of one solver; see `struct State` in `solver.cuh`.
 struct Buffers {
     cells: CudaSlice<u32>,
     score: CudaSlice<f32>,
-    start_score: CudaSlice<f32>,
     best_key: CudaSlice<u64>,
     rej_key: CudaSlice<u64>,
     seen_acc: CudaSlice<u32>,
     seen_rej: CudaSlice<u32>,
+    /// The two halves of `parents` in `struct State`, one after the other.
     parents: CudaSlice<u32>,
     seeds: CudaSlice<AffineTransform>,
     entry_key: CudaSlice<u64>,
     entry_cell: CudaSlice<i32>,
     entry_shift: CudaSlice<u8>,
-    improved: CudaSlice<i32>,
     queues: [CudaSlice<u32>; 2],
     counters: CudaSlice<u32>,
     comparisons: CudaSlice<u64>,
@@ -175,13 +207,16 @@ struct GpuSolver {
     grid_width: usize,
     grid_height: usize,
     cell_size: usize,
-    seed: u64,
     /// Passes launched so far. The first scores the seeds.
     passes: u64,
     /// The latest queue length the host has seen.
     last_len: usize,
     /// The queue length from which a pass is ordered by tile; [`SORT_FROM`] but in tests.
     sort_from: usize,
+    /// Whether chunks run as graphs; always but in the test that compares the two.
+    use_graphs: bool,
+    /// Whether the lane's chunk graphs, `[unsorted, sorted]`, hold this solver's arguments.
+    loaded: [bool; 2],
     /// Whether the queue has been seen empty.
     done: bool,
     score_cfg: LaunchConfig,
@@ -208,8 +243,83 @@ fn tf_words(cm: &AffineTransform) -> [u32; TF_WORDS] {
     ]
 }
 
-fn ptr<T>(slice: &CudaSlice<T>, stream: &CudaStream) -> u64 {
+fn device_ptr<T>(slice: &CudaSlice<T>, stream: &CudaStream) -> u64 {
     slice.device_ptr(stream).0
+}
+
+/// [`CHUNK`] passes as an executable graph, launched with one call.
+///
+/// Built node by node rather than captured from a stream: a capture in progress is broken
+/// by any call that synchronizes the whole device meanwhile, from whatever thread, such as
+/// another run freeing page-locked memory.
+///
+/// A graph outlives the solver that built it: it stays with the [`Lane`], and the next
+/// solver on that lane loads its own arguments into the nodes ([`GpuSolver::load_chunk`]),
+/// a tenth of the cost of building another.
+pub(crate) struct ChunkGraph {
+    graph: sys::CUgraph,
+    /// Null until the graph is instantiated.
+    exec: sys::CUgraphExec,
+    /// The kernel nodes, in the order `pass_kernels` gives their kernels.
+    nodes: Vec<sys::CUgraphNode>,
+}
+
+// SAFETY: driver handles, which any thread may use while the context is current; a graph
+// is used by one thread at a time, whichever holds its lane.
+unsafe impl Send for ChunkGraph {}
+
+impl ChunkGraph {
+    fn launch(&self, stream: &CudaStream) -> Result<(), DriverError> {
+        // SAFETY: an instantiated graph of the stream's context, alive until dropped. Its
+        // kernels read the buffers of the solver that loaded its arguments last, which
+        // waits for the stream before freeing them.
+        unsafe { result::graph::launch(self.exec, stream.cu_stream()) }
+    }
+}
+
+impl Drop for ChunkGraph {
+    fn drop(&mut self) {
+        // SAFETY: handles this graph created and nothing else holds; launches still in
+        // flight complete normally.
+        unsafe {
+            if !self.exec.is_null() {
+                let _ = result::graph::exec_destroy(self.exec);
+            }
+            let _ = result::graph::destroy(self.graph);
+        }
+    }
+}
+
+/// Where `GpuSolver::pass_kernels` hands each kernel of a pass: the function, its launch
+/// configuration and its parameters.
+type KernelSink<'a> =
+    dyn FnMut(&CudaFunction, LaunchConfig, &mut [*mut c_void]) -> Result<(), DriverError> + 'a;
+
+/// The driver's description of a kernel node: `func` launched with `cfg` and `params`.
+fn kernel_node(
+    func: &CudaFunction,
+    cfg: LaunchConfig,
+    params: &mut [*mut c_void],
+) -> sys::CUDA_KERNEL_NODE_PARAMS {
+    sys::CUDA_KERNEL_NODE_PARAMS {
+        func: func.cu_function(),
+        gridDimX: cfg.grid_dim.0,
+        gridDimY: cfg.grid_dim.1,
+        gridDimZ: cfg.grid_dim.2,
+        blockDimX: cfg.block_dim.0,
+        blockDimY: cfg.block_dim.1,
+        blockDimZ: cfg.block_dim.2,
+        sharedMemBytes: cfg.shared_mem_bytes,
+        kernelParams: params.as_mut_ptr(),
+        extra: ptr::null_mut(),
+        kern: ptr::null_mut(),
+        ctx: ptr::null_mut(),
+    }
+}
+
+/// A kernel parameter for the driver: a pointer to its value, which the driver copies.
+fn param<T>(value: &mut T) -> *mut c_void {
+    (value as *mut T).cast()
 }
 
 /// Device memory for `len` values, left as it is: the kernels write each value before
@@ -220,14 +330,6 @@ fn uninit<T: DeviceRepr>(
 ) -> Result<CudaSlice<T>, DriverError> {
     // SAFETY: device memory, which the host never reads before a kernel has written it.
     unsafe { stream.alloc(len.max(1)) }
-}
-
-/// SplitMix64's output function.
-fn splitmix64(mut z: u64) -> u64 {
-    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 impl GpuSolver {
@@ -269,12 +371,11 @@ impl GpuSolver {
         let bufs = Buffers {
             cells: uninit(s, TF_WORDS * n)?,
             score: uninit(s, n)?,
-            start_score: uninit(s, n)?,
             best_key: uninit(s, n)?,
             rej_key: uninit(s, n)?,
             seen_acc: uninit(s, TF_WORDS * n)?,
             seen_rej: uninit(s, TF_WORDS * n)?,
-            parents: uninit(s, TF_WORDS * n)?,
+            parents: uninit(s, 2 * TF_WORDS * n)?,
             seeds: match seeds {
                 Seeds::Host(seeds) if seeds.is_empty() => uninit(s, 1)?,
                 Seeds::Host(seeds) => s.clone_htod(&seeds)?,
@@ -284,9 +385,8 @@ impl GpuSolver {
             entry_key: uninit(s, entries)?,
             entry_cell: uninit(s, entries)?,
             entry_shift: uninit(s, entries)?,
-            improved: uninit(s, n)?,
             queues: [uninit(s, 4 * n)?, uninit(s, 4 * n)?],
-            counters: uninit(s, 4)?,
+            counters: uninit(s, COUNTERS)?,
             comparisons: uninit(s, 1)?,
             tile_count: s.alloc_zeros(tiles)?,
             tile_next: uninit(s, tiles)?,
@@ -300,27 +400,32 @@ impl GpuSolver {
             cell_size: cell_size as i32,
             tile_cells: TILE_CELLS as i32,
             tiles_w: tiles_w as i32,
-            _pad: 0,
-            cells: ptr(&bufs.cells, s),
-            score: ptr(&bufs.score, s),
-            start_score: ptr(&bufs.start_score, s),
-            best_key: ptr(&bufs.best_key, s),
-            rej_key: ptr(&bufs.rej_key, s),
-            seen_acc: ptr(&bufs.seen_acc, s),
-            seen_rej: ptr(&bufs.seen_rej, s),
-            parents: ptr(&bufs.parents, s),
-            seeds: ptr(&bufs.seeds, s),
-            entry_key: ptr(&bufs.entry_key, s),
-            entry_cell: ptr(&bufs.entry_cell, s),
-            entry_shift: ptr(&bufs.entry_shift, s),
-            improved: ptr(&bufs.improved, s),
-            counters: ptr(&bufs.counters, s),
-            comparisons: ptr(&bufs.comparisons, s),
-            tile_count: ptr(&bufs.tile_count, s),
-            tile_next: ptr(&bufs.tile_next, s),
-            sorted: ptr(&bufs.sorted, s),
+            group_from: group_from(&score_config(gpu.multiprocessors())),
+            seed,
+            cells: device_ptr(&bufs.cells, s),
+            score: device_ptr(&bufs.score, s),
+            best_key: device_ptr(&bufs.best_key, s),
+            rej_key: device_ptr(&bufs.rej_key, s),
+            seen_acc: device_ptr(&bufs.seen_acc, s),
+            seen_rej: device_ptr(&bufs.seen_rej, s),
+            parents: {
+                let first = device_ptr(&bufs.parents, s);
+                [first, first + (4 * TF_WORDS * n) as u64]
+            },
+            seeds: device_ptr(&bufs.seeds, s),
+            entry_key: device_ptr(&bufs.entry_key, s),
+            entry_cell: device_ptr(&bufs.entry_cell, s),
+            entry_shift: device_ptr(&bufs.entry_shift, s),
+            counters: device_ptr(&bufs.counters, s),
+            comparisons: device_ptr(&bufs.comparisons, s),
+            tile_count: device_ptr(&bufs.tile_count, s),
+            tile_next: device_ptr(&bufs.tile_next, s),
+            sorted: device_ptr(&bufs.sorted, s),
         };
-        let queue_ptrs = [ptr(&bufs.queues[0], s), ptr(&bufs.queues[1], s)];
+        let queue_ptrs = [
+            device_ptr(&bufs.queues[0], s),
+            device_ptr(&bufs.queues[1], s),
+        ];
         let sms = gpu.multiprocessors();
         let cell_cfg = LaunchConfig {
             grid_dim: (4 * sms, 1, 1),
@@ -331,7 +436,7 @@ impl GpuSolver {
         let mut init = s.launch_builder(&gpu.kernels().solve_init);
         init.arg(&state).arg(&seed_count);
         // SAFETY: the arguments match `solve_init` one for one; it writes the per-cell
-        // buffers of `state`, sized for the grid above, and the three counters.
+        // buffers of `state`, sized for the grid above, and the counters.
         unsafe { init.launch(cell_cfg) }?;
         Ok(GpuSolver {
             gpu: gpu.clone(),
@@ -347,77 +452,211 @@ impl GpuSolver {
             grid_width,
             grid_height,
             cell_size,
-            seed,
             passes: 0,
             done: false,
             last_len: seed_count as usize,
             sort_from: SORT_FROM,
-            // Enough warps to fill every multiprocessor; a longer queue is strided.
-            score_cfg: LaunchConfig {
-                grid_dim: (8 * sms, 1, 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            },
+            use_graphs: true,
+            loaded: [false; 2],
+            score_cfg: score_config(sms),
             cell_cfg,
         })
     }
 
-    /// Queues one pass on the stream.
+    /// Launches one pass.
     fn launch_pass(&mut self) -> Result<(), DriverError> {
         let parity = (self.passes & 1) as i32;
-        let seeded = (self.passes == 0) as i32;
-        // The tie-break salt: a pure function of the seed and the pass.
-        let salt = splitmix64(self.seed ^ self.passes.wrapping_mul(0xD1B5_4A32_D192_ED03)) as u32;
-        let in_q = self.queue_ptrs[parity as usize];
-        let out_q = self.queue_ptrs[parity as usize ^ 1];
-        let kernels = self.gpu.kernels();
-
+        let seeded = self.passes == 0;
         // The first pass reads the seeds, identified by their position, so it keeps its
-        // order. A later one is ordered by tile when the queue was long when last seen,
-        // a chunk or two ago: queue lengths change gradually.
-        if seeded == 0 && self.last_len >= self.sort_from {
-            let mut scan = self.stream.launch_builder(&kernels.sort_scan);
-            scan.arg(&self.state);
+        // order.
+        let sorted = !seeded && self.sorts();
+        self.gpu.context().bind_to_thread()?;
+        let stream = self.stream.cu_stream();
+        self.pass_kernels(parity, seeded, sorted, &mut |func, cfg, params| {
+            // SAFETY: `pass_kernels` gives each kernel its arguments one for one. Every
+            // pointer among them points into this solver's buffers, sized in `new` for the
+            // grid and the longest queue a pass can produce, and alive until `drop` has
+            // waited for the stream.
+            unsafe {
+                result::launch_kernel(
+                    func.cu_function(),
+                    cfg.grid_dim,
+                    cfg.block_dim,
+                    cfg.shared_mem_bytes,
+                    stream,
+                    params,
+                )
+            }
+        })?;
+        self.passes += 1;
+        Ok(())
+    }
+
+    /// Whether the next passes are ordered by tile: when the queue was long when last
+    /// seen, a chunk or two ago. Queue lengths change gradually.
+    fn sorts(&self) -> bool {
+        self.last_len >= self.sort_from
+    }
+
+    /// Launches the next [`CHUNK`] passes, and before them the first pass if it has not
+    /// run: the passes after it as a graph, built on first use.
+    fn launch_chunk(&mut self) -> Result<(), DriverError> {
+        if !self.use_graphs {
+            for _ in 0..CHUNK {
+                self.launch_pass()?;
+            }
+            return Ok(());
+        }
+        if self.passes == 0 {
+            self.launch_pass()?;
+        }
+        // Every chunk starts one pass past a multiple of `CHUNK`, on the parity the graphs
+        // were built for.
+        debug_assert_eq!(self.passes % CHUNK as u64, 1);
+        let sorted = self.sorts();
+        let v = sorted as usize;
+        let lane = self.lane.as_mut().expect("a running solver has its lane");
+        let chunk = match lane.graphs[v].take() {
+            Some(chunk) if self.loaded[v] => chunk,
+            Some(chunk) => {
+                self.load_chunk(&chunk, sorted)?;
+                chunk
+            }
+            None => self.build_chunk(sorted)?,
+        };
+        self.loaded[v] = true;
+        let launched = chunk.launch(&self.stream);
+        self.lane.as_mut().expect("taken from it above").graphs[v] = Some(chunk);
+        launched?;
+        self.passes += CHUNK as u64;
+        Ok(())
+    }
+
+    /// Loads this solver's arguments into the nodes of `chunk`, a graph of the `sorted`
+    /// variant built by an earlier solver on this lane, which has finished with it.
+    fn load_chunk(&self, chunk: &ChunkGraph, sorted: bool) -> Result<(), DriverError> {
+        self.gpu.context().bind_to_thread()?;
+        let mut nodes = chunk.nodes.iter();
+        for k in 0..CHUNK {
+            let parity = 1 ^ (k as i32 & 1);
+            self.pass_kernels(parity, false, sorted, &mut |func, cfg, params| {
+                let node = *nodes.next().expect("one node per kernel");
+                let node_params = kernel_node(func, cfg, params);
+                // SAFETY: the node of the same kernel in a graph of the same variant, whose
+                // launches have completed (its lane was handed on only once its stream had
+                // finished); the driver copies the parameters, which `pass_kernels` gives
+                // one for one, pointing into this solver's buffers.
+                unsafe { sys::cuGraphExecKernelNodeSetParams_v2(chunk.exec, node, &node_params) }
+                    .result()
+            })?;
+        }
+        Ok(())
+    }
+
+    /// [`CHUNK`] passes, the first of parity 1, as a graph: each kernel a node that waits
+    /// for the one before.
+    fn build_chunk(&self, sorted: bool) -> Result<ChunkGraph, DriverError> {
+        self.gpu.context().bind_to_thread()?;
+        let mut graph = ptr::null_mut();
+        // SAFETY: creates an empty graph into `graph`.
+        unsafe { sys::cuGraphCreate(&mut graph, 0) }.result()?;
+        // Destroys the graph if anything below fails.
+        let mut chunk = ChunkGraph {
+            graph,
+            exec: ptr::null_mut(),
+            nodes: Vec::new(),
+        };
+        for k in 0..CHUNK {
+            let parity = 1 ^ (k as i32 & 1);
+            self.pass_kernels(parity, false, sorted, &mut |func, cfg, params| {
+                let node_params = kernel_node(func, cfg, params);
+                let dependencies = chunk.nodes.last().map(std::slice::from_ref).unwrap_or(&[]);
+                let mut node = ptr::null_mut();
+                // SAFETY: adds a kernel node to the graph created above, after the node
+                // before it. The driver copies the parameters, which `pass_kernels` gives
+                // one for one, pointing into this solver's buffers: the graph is launched
+                // with them only by this solver, which waits for its stream before freeing
+                // them, and the next solver loads its own before launching it.
+                unsafe {
+                    sys::cuGraphAddKernelNode_v2(
+                        &mut node,
+                        graph,
+                        dependencies.as_ptr(),
+                        dependencies.len(),
+                        &node_params,
+                    )
+                }
+                .result()?;
+                chunk.nodes.push(node);
+                Ok(())
+            })?;
+        }
+        // SAFETY: instantiates the complete graph created above.
+        chunk.exec =
+            unsafe { result::graph::instantiate(graph, sys::CUgraphInstantiate_flags(0)) }?;
+        Ok(chunk)
+    }
+
+    /// The kernels of one pass of parity `parity`, in order, each with its launch
+    /// configuration and arguments, handed to `sink`: the first pass if `seeded`, ordered
+    /// by tile if `sorted`. Every argument but these three is fixed for the solver, and the
+    /// kernels take the rest from device memory, so a pass of a parity is the same launch
+    /// every time, which a graph can replay.
+    fn pass_kernels(
+        &self,
+        parity: i32,
+        seeded: bool,
+        sorted: bool,
+        sink: &mut KernelSink<'_>,
+    ) -> Result<(), DriverError> {
+        let kernels = self.gpu.kernels();
+        let mut state = self.state;
+        let (mut parity, mut seeded) = (parity, seeded as i32);
+        let mut in_q = self.queue_ptrs[parity as usize];
+        let mut out_q = self.queue_ptrs[parity as usize ^ 1];
+        if sorted {
+            // `sort_scan`: one block of `SORT_THREADS`; the tile counts are the previous
+            // pass's, of exactly this pass's queue.
             let one_block = LaunchConfig {
                 grid_dim: (1, 1, 1),
                 block_dim: (1024, 1, 1),
                 shared_mem_bytes: 0,
             };
-            // SAFETY: matches `sort_scan`, one block of `SORT_THREADS`; the tile counts
-            // are the previous pass's, of exactly this pass's queue.
-            unsafe { scan.launch(one_block) }?;
-            let mut scatter = self.stream.launch_builder(&kernels.sort_scatter);
-            scatter.arg(&self.state).arg(&in_q).arg(&parity);
-            // SAFETY: matches `sort_scatter`; `sorted` has room for the longest queue, and
-            // the tile offsets for every entry of this one.
-            unsafe { scatter.launch(self.cell_cfg) }?;
+            sink(
+                &kernels.sort_scan,
+                one_block,
+                &mut [param(&mut state), param(&mut parity)],
+            )?;
+            // `sort_scatter`: `sorted` has room for the longest queue, and the tile
+            // offsets for every entry of this one.
+            sink(
+                &kernels.sort_scatter,
+                self.cell_cfg,
+                &mut [param(&mut state), param(&mut in_q), param(&mut parity)],
+            )?;
         }
-
-        let mut score = self.stream.launch_builder(&kernels.solve_score);
-        score
-            .arg(&self.state)
-            .arg(&in_q)
-            .arg(&parity)
-            .arg(&seeded)
-            .arg(&salt);
-        // SAFETY: the arguments match `solve_score` one for one. Every pointer in `state`
-        // and both queues point into this solver's buffers, sized in `new` for the grid
-        // and the longest queue a pass can produce, and alive until `drop` has waited for
-        // the stream.
-        unsafe { score.launch(self.score_cfg) }?;
-
-        let mut commit = self.stream.launch_builder(&kernels.solve_commit);
-        commit.arg(&self.state).arg(&in_q).arg(&parity).arg(&seeded);
-        // SAFETY: as for `solve_score`.
-        unsafe { commit.launch(self.cell_cfg) }?;
-
-        let mut reproduce = self.stream.launch_builder(&kernels.solve_reproduce);
-        reproduce.arg(&self.state).arg(&out_q).arg(&parity);
-        // SAFETY: as for `solve_score`.
-        unsafe { reproduce.launch(self.cell_cfg) }?;
-
-        self.passes += 1;
-        Ok(())
+        sink(
+            &kernels.solve_score,
+            self.score_cfg,
+            &mut [
+                param(&mut state),
+                param(&mut in_q),
+                param(&mut parity),
+                param(&mut seeded),
+            ],
+        )?;
+        // `out_q` has room for four children per cell.
+        sink(
+            &kernels.solve_commit,
+            self.cell_cfg,
+            &mut [
+                param(&mut state),
+                param(&mut in_q),
+                param(&mut out_q),
+                param(&mut parity),
+                param(&mut seeded),
+            ],
+        )
     }
 
     /// Copies the length of the queue the last launched pass produced into `lens[slot]`,
@@ -541,7 +780,10 @@ mod tests {
                 let entries = self.bufs.queues[parity].slice(0..n);
                 self.stream.clone_dtoh(&entries).unwrap()
             });
+            // The last pass, of the other parity, wrote the parents this queue reads.
             let parents = self.stream.clone_dtoh(&self.bufs.parents).unwrap();
+            let n_words = TF_WORDS * self.grid_width * self.grid_height;
+            let parents = &parents[(parity ^ 1) * n_words..][..n_words];
             let gw = self.grid_width;
             queue
                 .unwrap_or_default()
@@ -680,16 +922,24 @@ mod tests {
 
     /// The plan's oracle for a pass: from the same queue, the GPU leaves every cell with
     /// the CPU's score to the bit, and with the CPU's transform wherever the lowest score
-    /// is not tied; and the cells hand on the same children.
+    /// is not tied; and the cells hand on the same children. Scored by groups of
+    /// `SCORE_GROUP` lanes and by whole warps alike.
     #[test]
     fn a_pass_leaves_every_cell_with_the_cpus_best() {
         let Some(gpu) = gpu() else { return };
+        for group_from in [0, i32::MAX] {
+            a_pass_is_the_cpus(&gpu, group_from);
+        }
+    }
+
+    fn a_pass_is_the_cpus(gpu: &Gpu, group_from: i32) {
         let seeds = scattered_seeds();
         let tied = tied_cells(&job(1, seeds.clone()));
 
         let mut cpu = job(1, seeds.clone()).into_cpu();
         assert!(!cpu.pass_for_tests());
-        let mut dev = GpuSolver::standalone(&gpu, job(1, seeds));
+        let mut dev = GpuSolver::standalone(gpu, job(1, seeds));
+        dev.state.group_from = group_from;
         dev.launch_pass().unwrap();
 
         let (on_cpu, on_gpu) = (cpu.cells_for_tests(), dev.cells());
@@ -780,6 +1030,96 @@ mod tests {
         assert_eq!(passes, unsorted_passes);
         assert_eq!(sorted_comparisons, comparisons);
         assert!(sorted == unsorted, "sorting the queue changed the grid");
+    }
+
+    /// Replaying the passes as graphs changes how they are launched and nothing else: the
+    /// grid, scores and comparison count come out as when every pass is launched on its
+    /// own, both with the queue ordered by tile and without.
+    #[test]
+    fn graphs_change_nothing() {
+        let Some(gpu) = gpu() else { return };
+        let solve = |use_graphs, sort_from| {
+            let mut dev = GpuSolver::standalone(&gpu, job(7, lattice_seeds()));
+            dev.use_graphs = use_graphs;
+            dev.sort_from = sort_from;
+            dev.run_until_done();
+            assert_eq!(dev.loaded.iter().any(|&l| l), use_graphs);
+            let comparisons = dev.stream.clone_dtoh(&dev.bufs.comparisons).unwrap()[0];
+            let cells: Vec<_> = dev
+                .cells()
+                .iter()
+                .map(|(cm, score)| (cm.as_ref().map(tf_words), score.to_bits()))
+                .collect();
+            (cells, comparisons, dev.passes)
+        };
+        for sort_from in [0, usize::MAX] {
+            let (direct, direct_comparisons, direct_passes) = solve(false, sort_from);
+            let (graphed, comparisons, _) = solve(true, sort_from);
+            assert!(direct_passes > CHUNK as u64, "only {direct_passes} passes");
+            assert_eq!(direct_comparisons, comparisons);
+            assert!(direct == graphed, "graphs changed the grid");
+        }
+    }
+
+    /// A chunk graph left on a lane by one solver runs the next solver on that lane with
+    /// the next solver's arguments: each solve on graphs left by another, of another seed
+    /// and seeds, ends as it does launched pass by pass.
+    #[test]
+    fn a_lanes_graphs_serve_the_next_solver() {
+        let Some(gpu) = gpu() else { return };
+        let solve = |seed, seeds: Vec<AffineTransform>, sort_from, use_graphs| {
+            let mut dev = GpuSolver::standalone(&gpu, job(seed, seeds));
+            dev.sort_from = sort_from;
+            dev.use_graphs = use_graphs;
+            // `sort_from` 0 runs every chunk sorted, `usize::MAX` none.
+            let fresh = dev.lane.as_ref().unwrap().graphs[(sort_from == 0) as usize].is_none();
+            dev.run_until_done();
+            let comparisons = dev.stream.clone_dtoh(&dev.bufs.comparisons).unwrap()[0];
+            let cells: Vec<_> = dev
+                .cells()
+                .iter()
+                .map(|(cm, score)| (cm.as_ref().map(tf_words), score.to_bits()))
+                .collect();
+            ((cells, comparisons), fresh)
+        };
+        for sort_from in [0, usize::MAX] {
+            let (direct7, _) = solve(7, lattice_seeds(), sort_from, false);
+            let (direct3, _) = solve(3, scattered_seeds(), sort_from, false);
+            // One lane throughout: each solver gives it back before the next takes it.
+            let (first, fresh) = solve(7, lattice_seeds(), sort_from, true);
+            assert!(fresh, "the first solver on graphs builds them");
+            assert!(first == direct7, "a built graph changed the grid");
+            let (second, fresh) = solve(3, scattered_seeds(), sort_from, true);
+            assert!(!fresh, "the second solver finds them");
+            assert!(second == direct3, "a reused graph changed the grid");
+            let (third, _) = solve(7, lattice_seeds(), sort_from, true);
+            assert!(third == direct7, "a graph reused again changed the grid");
+        }
+    }
+
+    /// Scoring by groups of `SCORE_GROUP` lanes rather than whole warps changes nothing:
+    /// whole solves, one scored by groups throughout and one by warps throughout, end with
+    /// the same grid, scores and comparison count.
+    #[test]
+    fn score_groups_change_nothing() {
+        let Some(gpu) = gpu() else { return };
+        let solve = |group_from| {
+            let mut dev = GpuSolver::standalone(&gpu, job(9, lattice_seeds()));
+            dev.state.group_from = group_from;
+            dev.run_until_done();
+            let comparisons = dev.stream.clone_dtoh(&dev.bufs.comparisons).unwrap()[0];
+            let cells: Vec<_> = dev
+                .cells()
+                .iter()
+                .map(|(cm, score)| (cm.as_ref().map(tf_words), score.to_bits()))
+                .collect();
+            (cells, comparisons, dev.passes)
+        };
+        let (grouped, grouped_comparisons, passes) = solve(0);
+        let (warps, comparisons, _) = solve(i32::MAX);
+        assert!(passes > CHUNK as u64, "only {passes} passes");
+        assert_eq!(grouped_comparisons, comparisons);
+        assert!(grouped == warps, "groups changed the grid");
     }
 
     /// A whole solve spreads the true shift as far as the CPU's does, and the same seed

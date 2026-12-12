@@ -24,7 +24,7 @@ mod scoring;
 mod solver;
 mod steps;
 
-pub(crate) use matcher::match_photos;
+pub(crate) use matcher::match_seeds;
 pub(crate) use solver::solve_pair;
 pub(crate) use steps::{next_seeds, DeviceMap, DeviceSeeds, NextStep};
 
@@ -56,9 +56,22 @@ struct Inner {
 /// What a solver needs from the host side to run: a stream of its own, and two slots of
 /// page-locked memory to read its queue length into. Creating them costs far more than a
 /// small solve does, so the [`Gpu`] keeps the ones its solvers are done with.
+///
+/// A lane also keeps the chunk graphs its solvers have built, for the next solver on it;
+/// see [`solver::ChunkGraph`].
 pub(crate) struct Lane {
+    pub(crate) graphs: [Option<solver::ChunkGraph>; 2],
     pub(crate) stream: Arc<CudaStream>,
     pub(crate) lens: [PinnedHostSlice<u32>; 2],
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        // The graphs are destroyed on whatever thread lets the lane go, which need not
+        // have the context current.
+        let _ = self.stream.context().bind_to_thread();
+        self.graphs = [None, None];
+    }
 }
 
 /// The entry points of the loaded module.
@@ -67,10 +80,9 @@ pub(crate) struct Kernels {
     _module: Arc<CudaModule>,
     #[cfg_attr(not(test), allow(dead_code))] // The scorer's test bench.
     pub(crate) score_transforms: CudaFunction,
-    /// The three kernels of a solver pass; see `kernels/solver.cuh`.
+    /// The two kernels of a solver pass; see `kernels/solver.cuh`.
     pub(crate) solve_score: CudaFunction,
     pub(crate) solve_commit: CudaFunction,
-    pub(crate) solve_reproduce: CudaFunction,
     pub(crate) solve_init: CudaFunction,
     pub(crate) sort_scan: CudaFunction,
     pub(crate) sort_scatter: CudaFunction,
@@ -82,6 +94,7 @@ pub(crate) struct Kernels {
     /// The feature matcher's kernels; see `kernels/matcher.cuh`.
     pub(crate) describe: CudaFunction,
     pub(crate) match_queries: CudaFunction,
+    pub(crate) match_seeds: CudaFunction,
     pub(crate) dedup_insert: CudaFunction,
     pub(crate) dedup_flag: CudaFunction,
     pub(crate) dedup_scatter: CudaFunction,
@@ -112,7 +125,6 @@ impl Kernels {
             score_transforms: module.load_function("score_transforms")?,
             solve_score: module.load_function("solve_score")?,
             solve_commit: module.load_function("solve_commit")?,
-            solve_reproduce: module.load_function("solve_reproduce")?,
             solve_init: module.load_function("solve_init")?,
             sort_scan: module.load_function("sort_scan")?,
             sort_scatter: module.load_function("sort_scatter")?,
@@ -123,6 +135,7 @@ impl Kernels {
             steps_seeds: module.load_function("steps_seeds")?,
             describe: module.load_function("describe")?,
             match_queries,
+            match_seeds: module.load_function("match_seeds")?,
             dedup_insert: module.load_function("dedup_insert")?,
             dedup_flag: module.load_function("dedup_flag")?,
             dedup_scatter: module.load_function("dedup_scatter")?,
@@ -194,7 +207,6 @@ impl Gpu {
     }
 
     /// The context every stream and buffer of this device lives in.
-    #[cfg_attr(not(test), allow(dead_code))] // The scorer's test bench.
     pub(crate) fn context(&self) -> &Arc<CudaContext> {
         &self.inner.ctx
     }
@@ -225,6 +237,7 @@ impl Gpu {
             ]
         };
         Ok(Lane {
+            graphs: [None, None],
             stream: ctx.new_stream()?,
             lens,
         })

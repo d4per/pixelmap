@@ -148,14 +148,18 @@ mod tests {
         })
     }
 
-    /// `optimize_translation` of every transform, on the device: the score and the
-    /// winning shift `(dx, dy)` of each.
+    /// The group sizes the device scorer comes in; see `group_optimize_translation`.
+    const GROUPS: [i32; 3] = [8, 16, 32];
+
+    /// `optimize_translation` of every transform, on the device, by groups of `group`
+    /// lanes: the score and the winning shift `(dx, dy)` of each.
     fn gpu_optimize(
         gpu: &Gpu,
         photo1: &Photo,
         photo2: &Photo,
         scoring: &CorrespondenceScoring,
         transforms: &[AffineTransform],
+        group: i32,
     ) -> Vec<(f32, i32, i32)> {
         let stream = gpu.context().default_stream();
         let d1 = DevicePhoto::upload(&stream, photo1).unwrap();
@@ -184,6 +188,7 @@ mod tests {
             .arg(&disc_arg)
             .arg(&fixed)
             .arg(&count)
+            .arg(&group)
             .arg(&mut score)
             .arg(&mut shift);
         // SAFETY: the arguments match `score_transforms` in pixelmap.cu one for one;
@@ -208,11 +213,22 @@ mod tests {
         transforms: &[AffineTransform],
     ) {
         let scoring = CorrespondenceScoring::new(photo1.clone(), photo2.clone(), radius);
-        let on_gpu = gpu_optimize(gpu, &photo1, &photo2, &scoring, transforms);
+        for group in GROUPS {
+            let on_gpu = gpu_optimize(gpu, &photo1, &photo2, &scoring, transforms, group);
+            assert_group_scores_like_cpu(&scoring, radius, transforms, &on_gpu, group);
+        }
+    }
 
+    fn assert_group_scores_like_cpu(
+        scoring: &CorrespondenceScoring,
+        radius: isize,
+        transforms: &[AffineTransform],
+        on_gpu: &[(f32, i32, i32)],
+        group: i32,
+    ) {
         let mut samples = Samples::new(radius as usize);
         let mut scored = 0usize;
-        for (cm, &(gpu_score, dx, dy)) in transforms.iter().zip(&on_gpu) {
+        for (cm, &(gpu_score, dx, dy)) in transforms.iter().zip(on_gpu) {
             let (cpu_score, cpu_best) =
                 scoring.optimize_translation(cm, &FixedTransform::new(cm), &mut samples);
             let gpu_best = AffineTransform {
@@ -223,7 +239,7 @@ mod tests {
             assert_eq!(
                 cpu_score.to_bits(),
                 gpu_score.to_bits(),
-                "radius {radius}, {cm:?}: CPU scores {cpu_score}, GPU {gpu_score}"
+                "radius {radius}, group {group}, {cm:?}: CPU scores {cpu_score}, GPU {gpu_score}"
             );
             assert_eq!(
                 (
@@ -234,7 +250,8 @@ mod tests {
                     gpu_best.translate_x.to_bits(),
                     gpu_best.translate_y.to_bits()
                 ),
-                "radius {radius}, {cm:?}: CPU shifts to {cpu_best:?}, GPU to {gpu_best:?}"
+                "radius {radius}, group {group}, {cm:?}: CPU shifts to {cpu_best:?}, GPU to \
+                 {gpu_best:?}"
             );
             if cpu_score != f32::MAX {
                 scored += 1;
@@ -284,11 +301,14 @@ mod tests {
             let photo2 = noise_photo(w, h, 6);
             let scoring = CorrespondenceScoring::new(photo1.clone(), photo2.clone(), 5);
             let mut s = Samples::new(5);
-            let on_gpu = gpu_optimize(&gpu, &photo1, &photo2, &scoring, &transforms);
-            for (cm, &result) in transforms.iter().zip(&on_gpu) {
-                let (cpu, _) = scoring.optimize_translation(cm, &FixedTransform::new(cm), &mut s);
-                assert_eq!(cpu, f32::MAX);
-                assert_eq!(result, (f32::MAX, 0, 0));
+            for group in GROUPS {
+                let on_gpu = gpu_optimize(&gpu, &photo1, &photo2, &scoring, &transforms, group);
+                for (cm, &result) in transforms.iter().zip(&on_gpu) {
+                    let (cpu, _) =
+                        scoring.optimize_translation(cm, &FixedTransform::new(cm), &mut s);
+                    assert_eq!(cpu, f32::MAX);
+                    assert_eq!(result, (f32::MAX, 0, 0));
+                }
             }
         }
     }

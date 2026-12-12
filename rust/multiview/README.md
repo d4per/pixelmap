@@ -203,10 +203,12 @@ edge, so a strip along each edge that only two photos share usually stays empty.
 overlap generously avoid it; so does anything seen by a third photo away from its edge.
 
 With the `cuda` feature (`--features cuda` on the command-line tool, which then takes
-`--gpu`), pixelmap runs every pair on an NVIDIA GPU through `Options::gpu`, about four times
-as fast from `medium` up: five 12 MP photos at `high` took 78 s on a 6-core laptop CPU and
-18 s on its GTX 1660 Ti. On a device, two pairs are mapped at a time and share their scaled
-photos; the run reports and produces the same as one pair at a time would.
+`--gpu`), pixelmap runs every pair on an NVIDIA GPU through `Options::gpu`, eight to ten
+times as fast from `medium` up. The rest of a reconstruction stays on the CPU, so a whole run
+gains less: five 12 MP photos at `high` took 43 s on a 6-core laptop CPU and 15 s with its
+GTX 1660 Ti, the laptop in its performance power mode. On a device, two pairs are mapped
+at a time and share their scaled photos; the run reports and produces the same as one pair
+at a time would.
 
 The command-line tool is not published to crates.io; build it from the repository.
 

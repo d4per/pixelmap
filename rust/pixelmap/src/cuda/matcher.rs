@@ -6,8 +6,12 @@
 //! not the CPU's own, but the search is exact, so its answers are.
 
 use super::scoring::DevicePhoto;
+use super::steps::DeviceSeeds;
 use super::{driver_error, Gpu};
-use crate::circular_feature_descriptor_matcher::{CircularFeatureDescriptorMatcher, FeatureMatch};
+use crate::affine_transform::AffineTransform;
+use crate::circular_feature_descriptor_matcher::CircularFeatureDescriptorMatcher;
+#[cfg(test)]
+use crate::circular_feature_descriptor_matcher::FeatureMatch;
 use crate::circular_feature_grid::row_half_widths;
 use crate::kdtree::Point;
 use crate::photo::Photo;
@@ -22,7 +26,9 @@ const MAX_DESC_RADIUS: usize = 12;
 
 /// `CircularFeatureDescriptorMatcher::match_photos` on `gpu`: the same matches, in the same
 /// order. Their `angle_delta` may differ in the last bits, the device's `atan2` not being
-/// the host's.
+/// the host's. The run itself never brings the matches over ([`match_seeds`]); this is the
+/// tests' view of them.
+#[cfg(test)]
 pub(crate) fn match_photos(
     gpu: &Gpu,
     photo1: &Arc<Photo>,
@@ -35,14 +41,110 @@ pub(crate) fn match_photos(
         "descriptor radius {circle_radius} is past the kernel's {MAX_DESC_RADIUS}"
     );
     let stride = CircularFeatureDescriptorMatcher::effective_stride(stride);
+    on_a_lane(gpu, |stream| {
+        let photo2 = || photo2.clone();
+        let Some(found) = find(gpu, stream, photo1, photo2, circle_radius, stride)? else {
+            return Ok(Vec::new());
+        };
+        let ids = stream.clone_dtoh(&found.ids)?;
+        let deltas = stream.clone_dtoh(&found.deltas)?;
+        let (w1, w2) = (photo1.width, found.w2);
+        Ok((0..found.count)
+            .map(|q| {
+                let (id, at) = (ids[q] as usize, q * stride);
+                FeatureMatch {
+                    x1: (id % w1) as u16,
+                    y1: (id / w1) as u16,
+                    x2: (at % w2) as u16,
+                    y2: (at / w2) as u16,
+                    angle_delta: deltas[q],
+                }
+            })
+            .collect())
+    })
+}
+
+/// The seeds of the init solves, forward from `photo1` to `photo2` and backward, on grids
+/// of `cell_size`: what `PixelMapProcessor::init` makes of [`match_photos`]' matches,
+/// made on the device from the matches there, which never come over. `None` when there
+/// are no matches. The seeds are ready to read from any stream.
+///
+/// `photo2` is asked for only once photo 1's half of the work is queued, so a photo 2
+/// still being made can be finished while the device works.
+///
+/// The seeds' rotations may differ from the host's by an ulp; see `seed_from_match`.
+pub(crate) fn match_seeds(
+    gpu: &Gpu,
+    photo1: &Arc<Photo>,
+    photo2: impl FnOnce() -> Arc<Photo>,
+    circle_radius: usize,
+    stride: usize,
+    cell_size: usize,
+) -> Result<Option<(DeviceSeeds, DeviceSeeds)>, Error> {
+    assert!(
+        circle_radius <= MAX_DESC_RADIUS,
+        "descriptor radius {circle_radius} is past the kernel's {MAX_DESC_RADIUS}"
+    );
+    let stride = CircularFeatureDescriptorMatcher::effective_stride(stride);
+    on_a_lane(gpu, |stream| {
+        let Some(found) = find(gpu, stream, photo1, photo2, circle_radius, stride)? else {
+            return Ok(None);
+        };
+        let n = found.count;
+        // SAFETY: `match_seeds` writes a seed into each for every query.
+        let (mut forward, mut backward) = unsafe {
+            (
+                stream.alloc::<AffineTransform>(n)?,
+                stream.alloc::<AffineTransform>(n)?,
+            )
+        };
+        let (n32, stride32, cell) = (n as u32, stride as u32, cell_size as u32);
+        let (w1, w2) = (photo1.width as u32, found.w2 as u32);
+        let mut launch = stream.launch_builder(&gpu.kernels().match_seeds);
+        launch
+            .arg(&found.ids)
+            .arg(&found.deltas)
+            .arg(&n32)
+            .arg(&stride32)
+            .arg(&w1)
+            .arg(&w2)
+            .arg(&cell)
+            .arg(&mut forward)
+            .arg(&mut backward);
+        // SAFETY: matches `match_seeds`: an id and an angle per query, ids below photo 1's
+        // pixel count, queries at pixels below photo 2's, and room for a seed per query in
+        // both.
+        unsafe { launch.launch(flat_config(gpu, n)) }?;
+        let seeds = |seeds| DeviceSeeds { seeds, len: n };
+        Ok(Some((seeds(forward), seeds(backward))))
+    })
+}
+
+/// Runs `work` on a lane's stream, and waits for the stream before returning, so that
+/// whatever `work` leaves on the device is ready to read from any stream; then gives the
+/// lane back.
+fn on_a_lane<T>(
+    gpu: &Gpu,
+    work: impl FnOnce(&Arc<CudaStream>) -> Result<T, DriverError>,
+) -> Result<T, Error> {
     let lane = gpu.lane().map_err(driver_error)?;
-    let result = run(gpu, &lane.stream, photo1, photo2, circle_radius, stride);
+    let result = work(&lane.stream).and_then(|t| lane.stream.synchronize().map(|()| t));
     // Everything the kernels read was allocated on the lane's stream; it is reused only
     // once that stream has finished.
     if lane.stream.synchronize().is_ok() {
         gpu.give_back(lane);
     }
     result.map_err(driver_error)
+}
+
+/// What `match_queries` leaves on the device: for each of `count` queries, the id of
+/// photo 1's descriptor nearest to it, and the angle between the two; and the width of
+/// photo 2, whose pixels the queries are.
+struct Found {
+    ids: CudaSlice<u32>,
+    deltas: CudaSlice<f32>,
+    count: usize,
+    w2: usize,
 }
 
 /// The descriptors of one photo on the device: `points[i]` (the key, and id `i`) and
@@ -375,35 +477,43 @@ fn build_tree(
     Ok(axes)
 }
 
-fn run(
+/// For every `stride`-th pixel of photo 2, the nearest descriptor of photo 1, as
+/// `match_photos` finds it, left on the device; `None` if either photo is empty or photo
+/// 1 has no descriptors. `photo2` is called once photo 1's tree is building.
+fn find(
     gpu: &Gpu,
     stream: &Arc<CudaStream>,
     photo1: &Arc<Photo>,
-    photo2: &Arc<Photo>,
+    photo2: impl FnOnce() -> Arc<Photo>,
     radius: usize,
     stride: usize,
-) -> Result<Vec<FeatureMatch>, DriverError> {
-    let (w1, w2) = (photo1.width, photo2.width);
-    if w1 * photo1.height == 0 || w2 * photo2.height == 0 {
-        return Ok(Vec::new());
+) -> Result<Option<Found>, DriverError> {
+    if photo1.width * photo1.height == 0 {
+        return Ok(None);
     }
     let half: Vec<i32> = row_half_widths(radius).iter().map(|&h| h as i32).collect();
     let half = stream.clone_htod(&half)?;
 
     // Photo 1's descriptors make the tree, its distinct keys, built in place.
-    // Held to the end, past the copy that waits for every kernel to finish.
-    let (device1, device2) = (
-        gpu.device_photo(stream, photo1)?,
-        gpu.device_photo(stream, photo2)?,
-    );
+    //
+    // This returns with the kernels still queued. The buffers made here are freed in
+    // stream order, after them; the device photos are the cache's, kept while the host
+    // photos the caller lends live.
+    let device1 = gpu.device_photo(stream, photo1)?;
     let one = describe(gpu, stream, &device1, radius, &half)?;
     let (mut tree_points, tree_n) = distinct_points(gpu, stream, &one.points)?;
     if tree_n == 0 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let tree_axes = build_tree(gpu, stream, &mut tree_points)?;
     let tree_n = tree_n as u32;
 
+    let photo2 = photo2();
+    let w2 = photo2.width;
+    if w2 * photo2.height == 0 {
+        return Ok(None);
+    }
+    let device2 = gpu.device_photo(stream, &photo2)?;
     let two = describe(gpu, stream, &device2, radius, &half)?;
     let count = (w2 * photo2.height).div_ceil(stride);
     let (count32, stride32) = (count as u32, stride as u32);
@@ -433,21 +543,12 @@ fn run(
     // `0, stride, ..`, all below `w2 * h2`), photo 1's angles for every id the tree
     // holds, and room for `count` results.
     unsafe { launch.launch(cfg) }?;
-    let ids = stream.clone_dtoh(&ids)?;
-    let deltas = stream.clone_dtoh(&deltas)?;
-
-    Ok((0..count)
-        .map(|q| {
-            let (id, at) = (ids[q] as usize, q * stride);
-            FeatureMatch {
-                x1: (id % w1) as u16,
-                y1: (id / w1) as u16,
-                x2: (at % w2) as u16,
-                y2: (at / w2) as u16,
-                angle_delta: deltas[q],
-            }
-        })
-        .collect())
+    Ok(Some(Found {
+        ids,
+        deltas,
+        count,
+        w2,
+    }))
 }
 
 // `Point` is `KeyPoint` of `matcher.cuh`, which the kernels load 16 bytes at a time.
@@ -569,6 +670,59 @@ mod tests {
                 assert!((c.angle_delta - d.angle_delta).abs() <= 2e-5);
             }
         }
+    }
+
+    /// The init seeds made on the device are the host's, `seeds::from_match` of the very
+    /// same matches in both directions, except that a rotation may be an ulp apart where
+    /// the host's `sin` or `cos` is not correctly rounded; and where the rotation agrees,
+    /// so does everything else, to the bit.
+    #[test]
+    fn device_seeds_are_the_hosts() {
+        let Some(gpu) = gpu() else { return };
+        let (photo1, photo2) = (
+            Arc::new(structured_photo(160, 120, 5)),
+            Arc::new(structured_photo(150, 110, 105)),
+        );
+        let (stride, cell) = (3, 5);
+        let matches = match_photos(&gpu, &photo1, &photo2, 10, stride).unwrap();
+        let (forward, backward) = match_seeds(&gpu, &photo1, || photo2.clone(), 10, stride, cell)
+            .unwrap()
+            .expect("the photos match");
+        let (forward, backward) = (forward.download().unwrap(), backward.download().unwrap());
+        assert_eq!(
+            (forward.len(), backward.len()),
+            (matches.len(), matches.len())
+        );
+        let ulps = |a: f32, b: f32| (a.to_bits() as i32).wrapping_sub(b.to_bits() as i32).abs();
+        let mut rotations_apart = 0;
+        for (m, dev) in matches.iter().zip(forward.iter().zip(&backward)) {
+            let (x1, y1, x2, y2) = (m.x1 as f32, m.y1 as f32, m.x2 as f32, m.y2 as f32);
+            let vv = -m.angle_delta;
+            let host = (
+                crate::seeds::from_match(x1, y1, x2, y2, vv, cell),
+                crate::seeds::from_match(x2, y2, x1, y1, -vv, cell),
+            );
+            for (h, d) in [(host.0, *dev.0), (host.1, *dev.1)] {
+                assert_eq!((h.origin_x, h.origin_y), (d.origin_x, d.origin_y));
+                let (hr, dr) = ([h.a11, h.a12, h.a21, h.a22], [d.a11, d.a12, d.a21, d.a22]);
+                if hr.map(f32::to_bits) == dr.map(f32::to_bits) {
+                    assert_eq!(h, d, "same rotation, different seed");
+                } else {
+                    rotations_apart += 1;
+                    assert!(
+                        hr.iter().zip(&dr).all(|(&a, &b)| ulps(a, b) <= 1),
+                        "{h:?} {d:?}"
+                    );
+                    let off = (h.translate_x - d.translate_x).abs()
+                        + (h.translate_y - d.translate_y).abs();
+                    assert!(off < 1e-3, "{h:?} {d:?}");
+                }
+            }
+        }
+        assert!(
+            rotations_apart * 20 < 2 * matches.len(),
+            "{rotations_apart} rotations apart"
+        );
     }
 
     /// A key from `-spread..=spread` per component, or with the even components

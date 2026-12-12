@@ -1,6 +1,6 @@
 // The GPU twin of `CorrespondenceMappingAlgorithm` (correspondence_mapping_algorithm.rs):
-// one pass of the relaxation as three kernels, `solve_score`, `solve_commit` and
-// `solve_reproduce`, launched in that order on one stream.
+// one pass of the relaxation as two kernels, `solve_score` and `solve_commit`, launched in
+// that order on one stream.
 //
 // The CPU pass scores its queue one candidate at a time, and a cell ends it holding the
 // lowest-scoring candidate it was offered that beat what it held when the pass began. The
@@ -45,41 +45,47 @@ struct Tf {
 };
 
 // Everything one solver keeps on the device. Per cell: its transform, its score, the
-// score it held when the pass began, the keys of the pass's winner and loser, the two
-// `Seen` transforms (`Fixed::pad` is 1 where one is set) and the transform it last handed
-// on. Per entry of the queue in flight: its key, its cell (-1 if it was skipped) and the
-// shift its scoring chose.
+// keys of the pass's winner and loser, the two `Seen` transforms (`Fixed::pad` is 1 where
+// one is set) and the transform it last handed on. Per entry of the queue in flight: its
+// key, its cell (-1 if it was skipped) and the shift its scoring chose.
 struct State {
     Images im;
     Disc disc;
     int32_t grid_w, grid_h, cell_size;
     // The tiles `sort_scatter` orders the queue by: `tile_cells` cells on a side,
-    // `tiles_w` across.
-    int32_t tile_cells, tiles_w, pad;
+    // `tiles_w` across. Queues of at least `group_from` entries are scored by groups of
+    // `SCORE_GROUP` lanes, shorter ones by whole warps; see `solve_score`.
+    int32_t tile_cells, tiles_w, group_from;
+    // The solve's seed, from which every pass draws its tie-break salt.
+    u64 seed;
     Tf* cells;
     float* score;
-    float* start_score;
+    // The lowest key offered to the cell in the pass, among the candidates that beat it;
+    // `SKIPPED` if none did.
     u64* best_key;
+    // The highest key offered to the cell in the pass, plus one; 0 if none was. The one
+    // keeps every live value apart from the cleared one.
     u64* rej_key;
     Fixed* seen_acc;
     Fixed* seen_rej;
-    Tf* parents;
+    // The transforms the cells hand on, by the parity of the pass that handed them on: a
+    // pass reads its parents from `parents[parity ^ 1]` while its winners write
+    // `parents[parity]`, so no cell's parent changes under the pass that reads it.
+    Tf* parents[2];
     const Seed* seeds;
     u64* entry_key;
     int32_t* entry_cell;
     uint8_t* entry_shift;
-    // The cells that changed in the pass, `counters[2]` of them.
-    int32_t* improved;
     // [0], [1]: the queue lengths, the pass reading `counters[parity]` and writing
-    // `counters[parity ^ 1]`; [2]: the number of `improved` cells; [3]: whether the pass
-    // reads `sorted` rather than its queue.
+    // `counters[parity ^ 1]`; [2]: the number of passes done; [3 + parity]: whether the
+    // pass of that parity reads `sorted` rather than its queue.
     uint32_t* counters;
     u64* comparisons;
     // Per tile: how many entries of the next queue descend from its cells, and, once
     // `sort_scan` has run, where its entries go in `sorted`.
     uint32_t* tile_count;
     uint32_t* tile_next;
-    // The pass's queue ordered by tile, when `counters[3]` says so.
+    // The pass's queue ordered by tile, when `counters[3 + parity]` says so.
     uint32_t* sorted;
 };
 
@@ -91,8 +97,9 @@ __device__ __forceinline__ uint32_t tile_of(const State& s, int32_t c) {
 }
 
 // The queue the pass reads: its own, or the same entries ordered by tile.
-__device__ __forceinline__ const uint32_t* pass_queue(const State& s, const uint32_t* q) {
-    return s.counters[3] ? s.sorted : q;
+__device__ __forceinline__ const uint32_t* pass_queue(const State& s, const uint32_t* q,
+                                                      int32_t parity) {
+    return s.counters[3 + parity] ? s.sorted : q;
 }
 
 // murmur3's finalizer: a bijection of the 32-bit words, so distinct identities get
@@ -104,6 +111,16 @@ __device__ __forceinline__ uint32_t mix32(uint32_t h) {
     h *= 0xc2b2ae35u;
     h ^= h >> 16;
     return h;
+}
+
+// The tie-break salt of pass `pass` of a solve seeded `seed`: SplitMix64's output
+// function, a pure function of the two, as `GpuSolver` once computed it on the host.
+__device__ __forceinline__ uint32_t pass_salt(u64 seed, uint32_t pass) {
+    u64 z = seed ^ ((u64)pass * 0xD1B54A32D192ED03ull);
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return (uint32_t)(z ^ (z >> 31));
 }
 
 // `AffineTransform::extrapolate_mapping`, rounding as the CPU does: the intrinsics keep
@@ -152,10 +169,10 @@ __device__ __forceinline__ bool seen_is(const Fixed& seen, const Fixed& f) {
 //
 // In the first pass the entries are the seeds themselves, identified by their index. In
 // every later pass an entry is `parent cell * 4 + direction`, a child of the transform
-// that cell handed on, which is its identity too.
+// that cell handed on in the pass before, which is its identity too.
 __device__ __forceinline__ bool candidate(const State& s, const uint32_t* __restrict__ q,
-                                          int32_t seeded, uint32_t i, Tf& t, uint32_t& ident,
-                                          int32_t& cell) {
+                                          int32_t seeded, int32_t parity, uint32_t i, Tf& t,
+                                          uint32_t& ident, int32_t& cell) {
     if (seeded) {
         const Seed seed = s.seeds[i];
         t = Tf{seed.origin, seed.tx, seed.ty, seed.a11, seed.a12, seed.a21, seed.a22, 1};
@@ -168,7 +185,7 @@ __device__ __forceinline__ bool candidate(const State& s, const uint32_t* __rest
         int32_t gx = parent % s.grid_w + (dir == 0 ? -1 : dir == 1 ? 1 : 0);
         int32_t gy = parent / s.grid_w + (dir == 2 ? -1 : dir == 3 ? 1 : 0);
         int32_t x = gx * s.cell_size, y = gy * s.cell_size;
-        const Tf p = s.parents[parent];
+        const Tf p = s.parents[parity ^ 1][parent];
         t = (((uint32_t)x | ((uint32_t)y << 16)) == p.origin) ? p : extrapolate(p, x, y);
     }
     // `run_band` bounds the target by photo1's size, as it always has.
@@ -182,38 +199,32 @@ __device__ __forceinline__ bool candidate(const State& s, const uint32_t* __rest
     return true;
 }
 
-// Pass, step 1: one warp per entry scores it and offers it to its cell. Also opens the
-// pass: zeroes the next queue's length and the improved count, which the last kernel of
-// the previous pass was the last to read.
-extern "C" __global__ void solve_score(State s, const uint32_t* __restrict__ q, int32_t parity,
-                                       int32_t seeded, uint32_t salt) {
-    const uint32_t thread = blockIdx.x * blockDim.x + threadIdx.x;
-    if (thread == 0) {
-        s.counters[parity ^ 1] = 0;
-        s.counters[2] = 0;
-    }
-    // The tile counts were read by `sort_scan`, if at all; this pass's `solve_reproduce`
-    // counts afresh.
-    const uint32_t tiles = (uint32_t)(s.tiles_w * ((s.grid_h - 1) / s.tile_cells + 1));
-    for (uint32_t t = thread; t < tiles; t += gridDim.x * blockDim.x) s.tile_count[t] = 0;
-    q = pass_queue(s, q);
-    const uint32_t n = s.counters[parity];
-    const uint32_t warps = (gridDim.x * blockDim.x) >> 5;
-    const bool lead = (threadIdx.x & 31) == 0;
+// The lanes per candidate of `solve_score` on a long queue; see `State::group_from`.
+// `SCORE_GROUP` of solver.rs.
+#define SCORE_GROUP 8
+
+// `solve_score`'s entries `0..n` of queue `q`, one group of `G` lanes each (see
+// `group_mask`): each scores its entry and offers it to its cell.
+template <int G>
+__device__ __forceinline__ void score_entries(const State& s, const uint32_t* __restrict__ q,
+                                              int32_t parity, int32_t seeded, uint32_t n,
+                                              uint32_t salt) {
+    const uint32_t groups = (gridDim.x * blockDim.x) / G;
+    const bool lead = (threadIdx.x & (G - 1)) == 0;
     u64 scored = 0;
-    for (uint32_t i = thread >> 5; i < n; i += warps) {
+    for (uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) / G; i < n; i += groups) {
         Tf t;
         uint32_t ident;
         int32_t cell;
         u64 key = SKIPPED;
         int32_t at = -1;
         uint8_t shift = 0;
-        // Every lane computes the same values, so the branches are uniform and the whole
-        // warp reaches the scorer together.
-        if (candidate(s, q, seeded, i, t, ident, cell)) {
+        // Every lane of the group computes the same values, so the branches are uniform
+        // in the group and it reaches the scorer together.
+        if (candidate(s, q, seeded, parity, i, t, ident, cell)) {
             Fixed f = to_fixed(t);
             if (!seen_is(s.seen_acc[cell], f) && !seen_is(s.seen_rej[cell], f)) {
-                Scored r = warp_optimize_translation(s.im, s.disc, f);
+                Scored r = group_optimize_translation<G>(s.im, s.disc, f);
                 key = ((u64)__float_as_uint(r.score) << 32) | mix32(ident ^ salt);
                 at = cell;
                 shift = (uint8_t)((r.dx + 1) | ((r.dy + 1) << 2));
@@ -222,7 +233,7 @@ extern "C" __global__ void solve_score(State s, const uint32_t* __restrict__ q, 
                     // `optimize_translation` counts them.
                     if (r.score != FLT_MAX) scored += 5;
                     if (r.score < s.score[cell]) atomicMin(&s.best_key[cell], key);
-                    atomicMax(&s.rej_key[cell], key);
+                    atomicMax(&s.rej_key[cell], key + 1);
                 }
             }
         }
@@ -235,72 +246,95 @@ extern "C" __global__ void solve_score(State s, const uint32_t* __restrict__ q, 
     if (lead && scored) atomicAdd(s.comparisons, scored);
 }
 
-// Pass, step 2: one thread per entry. The winner of a cell, if any, takes it; the loser
-// with the highest key is the one the cell remembers rejecting. The highest key is the
-// winner's only when nothing else was scored for the cell, keys being unique.
-extern "C" __global__ void solve_commit(State s, const uint32_t* __restrict__ q, int32_t parity,
+// Pass, step 1: a group of lanes per entry scores it and offers it to its cell. Also
+// opens the pass: zeroes the next queue's length, which the previous pass's
+// `solve_commit` was the last to read, and the next pass's sorted flag, which nothing
+// reads before `sort_scan` sets it for that pass.
+//
+// Its arguments other than `State` are the same for every pass of a parity, so a run of
+// passes can be captured once and replayed as a graph: the salt comes from the pass count.
+extern "C" __global__ void solve_score(State s, const uint32_t* __restrict__ q, int32_t parity,
+                                       int32_t seeded) {
+    const uint32_t thread = blockIdx.x * blockDim.x + threadIdx.x;
+    if (thread == 0) {
+        s.counters[parity ^ 1] = 0;
+        s.counters[3 + (parity ^ 1)] = 0;
+    }
+    // The tile counts were read by `sort_scan`, if at all; this pass's `solve_commit`
+    // counts afresh.
+    const uint32_t tiles = (uint32_t)(s.tiles_w * ((s.grid_h - 1) / s.tile_cells + 1));
+    for (uint32_t t = thread; t < tiles; t += gridDim.x * blockDim.x) s.tile_count[t] = 0;
+    q = pass_queue(s, q, parity);
+    const uint32_t n = s.counters[parity];
+    const uint32_t salt = pass_salt(s.seed, s.counters[2]);
+    // A long queue keeps every lane busy either way, and smaller groups waste fewer of
+    // them; a short one is done sooner by whole warps, each candidate's turns spread over
+    // more lanes. Either way a candidate scores the same, to the bit.
+    if (n >= (uint32_t)s.group_from) {
+        score_entries<SCORE_GROUP>(s, q, parity, seeded, n, salt);
+    } else {
+        score_entries<32>(s, q, parity, seeded, n, salt);
+    }
+}
+
+// Pass, step 2: one thread per entry. The winner of a cell, if any, takes it, and if it
+// clearly improved the cell (`reproduces`) hands its transform on to the cell's
+// neighbours: the next pass's queue. The loser with the highest key is the one the cell
+// remembers rejecting. The highest key is the winner's only when nothing else was scored
+// for the cell, keys being unique.
+//
+// Each key is cleared by the one entry that holds it, for the next pass. Another entry of
+// the cell reads either the key or the cleared value, and neither is its own.
+//
+// Also closes the pass: counts it done, for the next pass's salt.
+extern "C" __global__ void solve_commit(State s, const uint32_t* __restrict__ q,
+                                        uint32_t* __restrict__ out_q, int32_t parity,
                                         int32_t seeded) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) s.counters[2] += 1;
     const uint32_t threads = gridDim.x * blockDim.x;
     const uint32_t n = s.counters[parity];
-    q = pass_queue(s, q);
+    q = pass_queue(s, q, parity);
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += threads) {
         const int32_t cell = s.entry_cell[i];
         if (cell < 0) continue;
         const u64 key = s.entry_key[i];
         const bool won = key == s.best_key[cell];
-        if (!won && key != s.rej_key[cell]) continue;
+        const bool rejected = key + 1 == s.rej_key[cell];
+        if (!won && !rejected) continue;
         Tf t;
         uint32_t ident;
         int32_t same_cell;
-        candidate(s, q, seeded, i, t, ident, same_cell);
+        candidate(s, q, seeded, parity, i, t, ident, same_cell);
         const Fixed f = to_fixed(t);
         if (won) {
+            s.best_key[cell] = SKIPPED;
+            if (rejected) s.rej_key[cell] = 0;
             const uint32_t shift = s.entry_shift[i];
             t.tx = __fadd_rn(t.tx, (float)((int32_t)(shift & 3) - 1));
             t.ty = __fadd_rn(t.ty, (float)((int32_t)(shift >> 2) - 1));
             t.has = 1;
-            s.start_score[cell] = s.score[cell];
-            s.score[cell] = __uint_as_float((uint32_t)(key >> 32));
+            const float start = s.score[cell];
+            const float score = __uint_as_float((uint32_t)(key >> 32));
+            s.score[cell] = score;
             s.cells[cell] = t;
             s.seen_acc[cell] = f;
-            s.improved[atomicAdd(&s.counters[2], 1u)] = cell;
+            // `reproduces`: an empty cell always passes on what filled it.
+            if (start == FLT_MAX || score < __fmul_rn(start, REPRODUCE_FACTOR)) {
+                s.parents[parity][cell] = t;
+                const int32_t gx = cell % s.grid_w, gy = cell / s.grid_w;
+                uint32_t dirs[4];
+                uint32_t k = 0;
+                if (gx > 0) dirs[k++] = 0;
+                if (gx < s.grid_w - 1) dirs[k++] = 1;
+                if (gy > 0) dirs[k++] = 2;
+                if (gy < s.grid_h - 1) dirs[k++] = 3;
+                const uint32_t at = atomicAdd(&s.counters[parity ^ 1], k);
+                for (uint32_t d = 0; d < k; ++d) out_q[at + d] = (uint32_t)cell * 4 + dirs[d];
+                atomicAdd(&s.tile_count[tile_of(s, cell)], k);
+            }
         } else {
-            s.seen_rej[cell] = f;
-        }
-    }
-}
-
-// Pass, step 3: every cell that changed and clearly improved (`reproduces`) hands its
-// transform to its neighbours, the next pass's queue; and the keys of every cell the pass
-// touched are reset for the next one.
-extern "C" __global__ void solve_reproduce(State s, uint32_t* __restrict__ out_q, int32_t parity) {
-    const uint32_t thread = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t threads = gridDim.x * blockDim.x;
-    const uint32_t m = s.counters[2];
-    for (uint32_t j = thread; j < m; j += threads) {
-        const int32_t c = s.improved[j];
-        const float start = s.start_score[c];
-        // `reproduces`: an empty cell always passes on what filled it.
-        if (!(start == FLT_MAX || s.score[c] < __fmul_rn(start, REPRODUCE_FACTOR))) continue;
-        s.parents[c] = s.cells[c];
-        const int32_t gx = c % s.grid_w, gy = c / s.grid_w;
-        uint32_t dirs[4];
-        uint32_t k = 0;
-        if (gx > 0) dirs[k++] = 0;
-        if (gx < s.grid_w - 1) dirs[k++] = 1;
-        if (gy > 0) dirs[k++] = 2;
-        if (gy < s.grid_h - 1) dirs[k++] = 3;
-        const uint32_t at = atomicAdd(&s.counters[parity ^ 1], k);
-        for (uint32_t d = 0; d < k; ++d) out_q[at + d] = (uint32_t)c * 4 + dirs[d];
-        atomicAdd(&s.tile_count[tile_of(s, c)], k);
-    }
-    if (thread == 0) s.counters[3] = 0;
-    const uint32_t n = s.counters[parity];
-    for (uint32_t i = thread; i < n; i += threads) {
-        const int32_t cell = s.entry_cell[i];
-        if (cell >= 0) {
-            s.best_key[cell] = SKIPPED;
             s.rej_key[cell] = 0;
+            s.seen_rej[cell] = f;
         }
     }
 }
@@ -326,6 +360,7 @@ extern "C" __global__ void solve_init(State s, uint32_t seeds) {
         s.counters[1] = 0;
         s.counters[2] = 0;
         s.counters[3] = 0;
+        s.counters[4] = 0;
         *s.comparisons = 0;
     }
 }
@@ -335,15 +370,15 @@ extern "C" __global__ void solve_init(State s, uint32_t seeds) {
 // whose discs overlap, so their reads hit the cache: the scorer takes a quarter less time
 // on a long queue. A pass's outcome does not depend on the order of its queue (keys are
 // order-free, parents are kept per cell, `Seen` is read as the pass found it), so this
-// changes nothing else. `solve_reproduce` counts each tile's entries as it queues them,
+// changes nothing else. `solve_commit` counts each tile's entries as it queues them,
 // `solve_score` clears the counts, and the host runs the two kernels below only for
 // long queues, where they pay.
 
 #define SORT_THREADS 1024
 
 // One block: where each tile's entries start in `sorted`, an exclusive prefix sum of
-// `tile_count`; and the pass told to read `sorted`.
-extern "C" __global__ void __launch_bounds__(SORT_THREADS) sort_scan(State s) {
+// `tile_count`; and the pass, of parity `parity`, told to read `sorted`.
+extern "C" __global__ void __launch_bounds__(SORT_THREADS) sort_scan(State s, int32_t parity) {
     __shared__ uint32_t warp_totals[SORT_THREADS / 32];
     __shared__ uint32_t carry;
     const uint32_t tiles = (uint32_t)(s.tiles_w * ((s.grid_h - 1) / s.tile_cells + 1));
@@ -377,7 +412,7 @@ extern "C" __global__ void __launch_bounds__(SORT_THREADS) sort_scan(State s) {
         if (threadIdx.x == 0) carry += warp_totals[SORT_THREADS / 32 - 1];
         __syncthreads();
     }
-    if (threadIdx.x == 0) s.counters[3] = 1;
+    if (threadIdx.x == 0) s.counters[3 + parity] = 1;
 }
 
 // Every entry of the pass's queue `q` to its tile's next slot in `sorted`.

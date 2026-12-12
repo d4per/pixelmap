@@ -14,6 +14,8 @@
 #include <climits>
 #include <cstdint>
 
+#include "solver.cuh"  // `Seed`
+
 typedef unsigned long long u64;
 
 // `Point` of kdtree.rs: the 6-D key and the id of the descriptor it came from, 16 bytes,
@@ -305,6 +307,49 @@ extern "C" __global__ void __launch_bounds__(32 * QUERY_WARPS)
             ids[q] = id;
             angle_delta[q] = __fsub_rn(__ldg(&angles1[id]), __ldg(&angles2[at]));
         }
+    }
+}
+
+// `seeds::from_match`: the seed of a match from `(x1, y1)` to `(x2, y2)`, rotated by
+// `angle`, snapped to the node of the `cell` grid at or above-left of `(x1, y1)`.
+//
+// The sine and cosine are computed in double and rounded once, so they are correctly
+// rounded. The host's `f32::sin` and `f32::cos` are not always: about one angle in a
+// hundred comes out an ulp apart, and which ones depends on the host's CPU. The rest is
+// `extrapolate_mapping`, rounded as the CPU rounds it.
+__device__ __forceinline__ Seed seed_from_match(uint32_t x1, uint32_t y1, float x2, float y2,
+                                                float angle, uint32_t cell) {
+    const float s = (float)sin((double)angle);
+    const float c = (float)cos((double)angle);
+    const uint32_t sx = x1 / cell * cell, sy = y1 / cell * cell;
+    const float dx = (float)((int32_t)sx - (int32_t)x1);
+    const float dy = (float)((int32_t)sy - (int32_t)y1);
+    Seed seed;
+    seed.origin = sx | (sy << 16);
+    seed.tx = __fadd_rn(__fadd_rn(__fmul_rn(dx, c), __fmul_rn(dy, -s)), x2);
+    seed.ty = __fadd_rn(__fadd_rn(__fmul_rn(dx, s), __fmul_rn(dy, c)), y2);
+    seed.a11 = c;
+    seed.a12 = -s;
+    seed.a21 = s;
+    seed.a22 = c;
+    return seed;
+}
+
+// The init solves' seeds from `match_queries`' results, as `PixelMapProcessor::init`
+// makes them from the matches: for query `q`, at pixel `q * stride` of photo 2 and
+// matched to pixel `ids[q]` of photo 1, the forward seed from photo 1 to photo 2 and the
+// backward one from photo 2 to photo 1, on grids of `cell`.
+extern "C" __global__ void match_seeds(const uint32_t* __restrict__ ids,
+                                       const float* __restrict__ deltas, uint32_t count,
+                                       uint32_t stride, uint32_t w1, uint32_t w2, uint32_t cell,
+                                       Seed* __restrict__ forward, Seed* __restrict__ backward) {
+    const uint32_t threads = gridDim.x * blockDim.x;
+    for (uint32_t q = blockIdx.x * blockDim.x + threadIdx.x; q < count; q += threads) {
+        const uint32_t id = ids[q], at = q * stride;
+        const uint32_t x1 = id % w1, y1 = id / w1, x2 = at % w2, y2 = at / w2;
+        const float delta = deltas[q];
+        forward[q] = seed_from_match(x1, y1, (float)x2, (float)y2, -delta, cell);
+        backward[q] = seed_from_match(x2, y2, (float)x1, (float)y1, delta, cell);
     }
 }
 

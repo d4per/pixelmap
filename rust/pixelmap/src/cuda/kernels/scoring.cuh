@@ -1,10 +1,10 @@
-// The GPU twin of `correspondence_scoring.rs`: one warp scores one candidate transform
-// and its four ±1 pixel translations, exactly as `CorrespondenceScoring::
+// The GPU twin of `correspondence_scoring.rs`: a group of lanes scores one candidate
+// transform and its four ±1 pixel translations, exactly as `CorrespondenceScoring::
 // optimize_translation` does.
 //
 // "Exactly" is meant bit for bit, and the oracle test in `cuda/scoring.rs` holds it to
 // that. It is achievable because everything up to the last step is integer: the Q16.16
-// walk, the bounds tests and the colour sums, which a warp may add in any order. The last
+// walk, the bounds tests and the colour sums, which a group may add in any order. The last
 // step is one f64 divide, one f64 multiply and one rounding to f32, all IEEE on both
 // sides, with the PTX built without fused multiply-adds (tools/build-ptx.sh).
 #pragma once
@@ -54,14 +54,28 @@ __device__ __forceinline__ void acc_add(Acc& a, uint32_t w1, uint32_t w2) {
     a.s2 += dr * dr + dg * dg + db * db;
 }
 
-__device__ __forceinline__ int32_t warp_sum(int32_t v) {
+// The lanes of this lane's group of `G`: `G` consecutive lanes, `G` a power of two up
+// to 32, aligned to `G`.
+template <int G>
+__device__ __forceinline__ uint32_t group_mask() {
+    if (G == 32) return FULL_MASK;
+    return ((1u << G) - 1u) << ((threadIdx.x & 31) & ~(uint32_t)(G - 1));
+}
+
+// The sum over the group of `mask`, in every lane of it. The xor partners of a lane all
+// lie in its own group, so groups that have gone their own ways do not wait for each
+// other.
+template <int G>
+__device__ __forceinline__ int32_t group_sum(int32_t v, uint32_t mask) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(FULL_MASK, v, o);
+    for (int o = G / 2; o > 0; o >>= 1) v += __shfl_xor_sync(mask, v, o);
     return v;
 }
 
-__device__ __forceinline__ Acc warp_sum(Acc a) {
-    return Acc{warp_sum(a.sr), warp_sum(a.sg), warp_sum(a.sb), warp_sum(a.s2)};
+template <int G>
+__device__ __forceinline__ Acc group_sum(Acc a, uint32_t mask) {
+    return Acc{group_sum<G>(a.sr, mask), group_sum<G>(a.sg, mask), group_sum<G>(a.sb, mask),
+               group_sum<G>(a.s2, mask)};
 }
 
 // `Acc::finish`.
@@ -105,17 +119,25 @@ struct Scored {
     int32_t dx, dy;
 };
 
-// `CorrespondenceScoring::optimize_translation`, by a whole warp; every lane gets the
-// result. Must be called by all 32 lanes together.
-__device__ Scored warp_optimize_translation(const Images& im, const Disc& disc, const Fixed& f) {
+// `CorrespondenceScoring::optimize_translation`, by a group of `G` lanes (see
+// `group_mask`); every lane of the group gets the result. Must be called by all of them
+// together; other groups may be anywhere.
+//
+// Smaller groups score more candidates at once, each sample loop taking more turns:
+// fewer lanes idle past the end of the disc, and fewer shuffles and less per-candidate
+// work per candidate, at a longer wait for any one candidate.
+template <int G>
+__device__ Scored group_optimize_translation(const Images& im, const Disc& disc,
+                                             const Fixed& f) {
     const Scored none = {FLT_MAX, 0, 0};
     if (im.w2 < 3 || im.h2 < 3) return none;
-    const int lane = threadIdx.x & 31;
+    const uint32_t mask = group_mask<G>();
+    const int sub = threadIdx.x & (G - 1);
 
     // The x taps, and the counts `is_comparable` needs.
     int32_t offered = 0, len = 0;
     Acc ax[3] = {};
-    for (int32_t j = lane; j < disc.len; j += 32) {
+    for (int32_t j = sub; j < disc.len; j += G) {
         int32_t i1, i2;
         if (!resolve_sample(im, f, __ldg(&disc.offs[j]), offered, i1, i2)) continue;
         len += 1;
@@ -124,15 +146,15 @@ __device__ Scored warp_optimize_translation(const Images& im, const Disc& disc, 
         acc_add(ax[1], w1, __ldg(&im.p2[i2]));
         acc_add(ax[2], w1, __ldg(&im.p2[i2 + 1]));
     }
-    offered = warp_sum(offered);
-    len = warp_sum(len);
+    offered = group_sum<G>(offered, mask);
+    len = group_sum<G>(len, mask);
     // `MIN_COMPARED`: at least half of what photo1 offered.
     if (!(len > 0 && len * 2 >= offered)) return none;
 
     double inv_n2 = 1.0 / ((double)len * (double)len);
-    float score_x1 = acc_finish(warp_sum(ax[0]), len, inv_n2);
-    float score_0 = acc_finish(warp_sum(ax[1]), len, inv_n2);
-    float score_x2 = acc_finish(warp_sum(ax[2]), len, inv_n2);
+    float score_x1 = acc_finish(group_sum<G>(ax[0], mask), len, inv_n2);
+    float score_0 = acc_finish(group_sum<G>(ax[1], mask), len, inv_n2);
+    float score_x2 = acc_finish(group_sum<G>(ax[2], mask), len, inv_n2);
 
     Scored best = {score_0, 0, 0};
     if (score_x1 < best.score && score_x1 < score_x2) {
@@ -147,7 +169,7 @@ __device__ Scored warp_optimize_translation(const Images& im, const Disc& disc, 
     // recomputing them is a handful of integer ops, cheaper than spilling them.
     Acc ay[2] = {};
     int32_t unused = 0;
-    for (int32_t j = lane; j < disc.len; j += 32) {
+    for (int32_t j = sub; j < disc.len; j += G) {
         int32_t i1, i2;
         if (!resolve_sample(im, f, __ldg(&disc.offs[j]), unused, i1, i2)) continue;
         uint32_t w1 = __ldg(&im.p1[i1]);
@@ -155,8 +177,8 @@ __device__ Scored warp_optimize_translation(const Images& im, const Disc& disc, 
         acc_add(ay[0], w1, __ldg(&im.p2[at - im.w2]));
         acc_add(ay[1], w1, __ldg(&im.p2[at + im.w2]));
     }
-    float score_y1 = acc_finish(warp_sum(ay[0]), len, inv_n2);
-    float score_y2 = acc_finish(warp_sum(ay[1]), len, inv_n2);
+    float score_y1 = acc_finish(group_sum<G>(ay[0], mask), len, inv_n2);
+    float score_y2 = acc_finish(group_sum<G>(ay[1], mask), len, inv_n2);
     if (score_y1 < best.score && score_y1 < score_y2) {
         best.score = score_y1;
         best.dy = -1;

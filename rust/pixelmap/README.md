@@ -195,14 +195,18 @@ width once rather than once per run, and on a GPU uploaded once as well, which t
 a fifth off each pair there. The cache does not change the mapping, on either engine.
 
 One pair of 12 MP photos, with the device already open, on a GTX 1660 Ti against a
-6-core i7-9750H:
+6-core i7-9750H, the laptop in its performance power mode:
 
 | Quality | CPU | GPU |
 |---------|-----|-----|
-| low     | 0.11 s | 0.03 s |
-| medium  | 0.5–0.7 s | 0.13 s |
-| high    | 1.9 s | 0.42 s |
-| ultra   | 3.5 s | 0.78 s |
+| low     | 0.12 s | 0.02 s |
+| medium  | 0.51 s | 0.06 s |
+| high    | 2.0 s | 0.24 s |
+| ultra   | 4.0 s | 0.40 s |
+
+In a power-saving mode the GPU runs take 20–40% longer: the host's share of the work,
+launching kernels and scaling photos, comes in short bursts that idle cores run at a low
+clock.
 
 The GPU is deterministic like the CPU, the same photos and seed giving the same mapping
 on a given device, but it settles ties between equally scoring candidates differently,
