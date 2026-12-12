@@ -78,6 +78,11 @@ struct Args {
     /// `--processing-mode`.
     #[arg(long, value_name = "SECONDS")]
     cancel_after: Option<f64>,
+
+    /// Run pixelmap's feature matching and solver on the first CUDA device.
+    #[cfg(feature = "cuda")]
+    #[arg(long)]
+    gpu: bool,
 }
 
 /// Accepts the radii pixelmap can score, so that a bad one is a usage error rather than a
@@ -134,8 +139,9 @@ fn run(args: Args) -> Result<(), String> {
     }
 
     let seed = seed();
+    let gpu = gpu(&args)?;
     if args.time_pair {
-        return time_pair(&args, &photos, seed);
+        return time_pair(&args, &photos, seed, gpu);
     }
 
     let options = Options::new()
@@ -145,6 +151,8 @@ fn run(args: Args) -> Result<(), String> {
         .refine_focal(args.refine_focal)
         .neighborhood_radius(args.radius)
         .init_neighborhood_radius(args.init_radius);
+    #[cfg(feature = "cuda")]
+    let options = options.gpu(gpu);
 
     let start = Instant::now();
     let result = match args.cancel_after {
@@ -600,7 +608,31 @@ fn describe_focal(focal: Option<f64>) -> String {
     focal.map_or_else(|| "none".to_string(), |f| format!("{f} mm equivalent"))
 }
 
-fn time_pair(args: &Args, photos: &[Arc<Photo>], seed: u64) -> Result<(), String> {
+/// The device pixelmap runs on: a CUDA device, or `None` for the CPU. Without the `cuda`
+/// feature it is always `None`.
+#[cfg(feature = "cuda")]
+type Device = Option<pixelmap::Gpu>;
+#[cfg(not(feature = "cuda"))]
+type Device = Option<std::convert::Infallible>;
+
+/// The device `--gpu` asks for, opened before the run so that a missing one fails at
+/// once.
+#[cfg(feature = "cuda")]
+fn gpu(args: &Args) -> Result<Device, String> {
+    if !args.gpu {
+        return Ok(None);
+    }
+    let gpu = pixelmap::Gpu::new().map_err(|e| e.to_string())?;
+    eprintln!("running pixelmap on {}", gpu.name());
+    Ok(Some(gpu))
+}
+
+#[cfg(not(feature = "cuda"))]
+fn gpu(_: &Args) -> Result<Device, String> {
+    Ok(None)
+}
+
+fn time_pair(args: &Args, photos: &[Arc<Photo>], seed: u64, gpu: Device) -> Result<(), String> {
     let start = Instant::now();
     // Built as the library builds each pair's, so the time is the one a run will see.
     let mut builder = Correspondence::builder()
@@ -613,6 +645,12 @@ fn time_pair(args: &Args, photos: &[Arc<Photo>], seed: u64) -> Result<(), String
     if let Some(radius) = args.init_radius {
         builder = builder.init_neighborhood_radius(radius);
     }
+    #[cfg(feature = "cuda")]
+    if let Some(gpu) = gpu {
+        builder = builder.gpu(gpu);
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = gpu;
     let mapping = builder
         .run(photos[0].clone(), photos[1].clone())
         .map_err(|e| e.to_string())?;

@@ -4,9 +4,10 @@ use std::fmt;
 
 /// Something a caller passed in that the pipeline cannot work with.
 ///
-/// Every variant describes a problem with the *input*, not a failure of the algorithm:
-/// correspondence mapping itself does not fail, it just maps less of the image (see
-/// [`Correspondence::coverage`](crate::Correspondence::coverage)).
+/// Every variant but `Gpu` describes a problem with the *input*, not a failure of the
+/// algorithm: correspondence mapping itself does not fail, it just maps less of the image
+/// (see [`Correspondence::coverage`](crate::Correspondence::coverage)). `Gpu`, present only
+/// with the `cuda` feature, reports a device that could not be used or failed mid-run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -42,6 +43,13 @@ pub enum Error {
 
     /// Serialized mapping data could not be decoded.
     Decode(DecodeError),
+
+    /// The CUDA device could not be opened, or failed during a run.
+    #[cfg(feature = "cuda")]
+    Gpu {
+        /// What the driver reported.
+        message: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -66,6 +74,8 @@ impl fmt::Display for Error {
                 dimensions.0, dimensions.1
             ),
             Error::Decode(inner) => write!(f, "could not decode mapping data: {inner}"),
+            #[cfg(feature = "cuda")]
+            Error::Gpu { message } => write!(f, "CUDA: {message}"),
         }
     }
 }

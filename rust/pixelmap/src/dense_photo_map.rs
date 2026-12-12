@@ -125,6 +125,24 @@ impl DensePhotoMap {
         }
     }
 
+    /// [`Self::with_cell_size`] holding `map_data`, laid out as this type stores it: the
+    /// device solver's maps come over in that layout.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_grid_data(
+        photo1: Arc<Photo>,
+        photo2: Arc<Photo>,
+        grid_width: usize,
+        grid_height: usize,
+        grid_cell_size: usize,
+        map_data: Vec<f32>,
+    ) -> Self {
+        assert_eq!(map_data.len(), grid_width * grid_height * 2);
+        DensePhotoMap {
+            map_data,
+            ..Self::with_cell_size(photo1, photo2, grid_width, grid_height, grid_cell_size)
+        }
+    }
+
     /// Returns the pixel size each grid cell covers horizontally in `photo1`.
     pub fn grid_cell_size(&self) -> usize {
         self.grid_cell_size
@@ -311,26 +329,27 @@ impl DensePhotoMap {
     ///   cells (not pixels).
     pub fn remove_outliers(&mut self, other: &DensePhotoMap, max_dist: f32) {
         let max_dist_sq = max_dist * max_dist;
-        for y in 0..self.grid_height {
-            for x in 0..self.grid_width {
-                // Map forward
-                let mapped = self.grid_coordinates(x, y);
-                if mapped.0.is_nan() {
+        let cell = self.grid_cell_size as f32;
+        // Each cell is judged on its own value and `other` alone, so the rows are
+        // independent.
+        crate::rows::for_each_row(&mut self.map_data, 2 * self.grid_width, |y, row| {
+            for (x, mapped) in row.chunks_exact_mut(2).enumerate() {
+                if mapped[0].is_nan() {
                     // Already invalid; set again to be sure
-                    self.set_grid_coordinates(x, y, f32::NAN, f32::NAN);
+                    mapped.copy_from_slice(&[f32::NAN; 2]);
                 } else {
                     // Map back
-                    let mapped_back = other.map_photo_pixel(mapped.0, mapped.1);
-                    let dx = x as f32 - mapped_back.0 / self.grid_cell_size as f32;
-                    let dy = y as f32 - mapped_back.1 / self.grid_cell_size as f32;
+                    let mapped_back = other.map_photo_pixel(mapped[0], mapped[1]);
+                    let dx = x as f32 - mapped_back.0 / cell;
+                    let dy = y as f32 - mapped_back.1 / cell;
 
                     // If the round trip is too far, mark as invalid
                     if dx.is_nan() || dy.is_nan() || (dx * dx + dy * dy > max_dist_sq) {
-                        self.set_grid_coordinates(x, y, f32::NAN, f32::NAN);
+                        mapped.copy_from_slice(&[f32::NAN; 2]);
                     }
                 }
             }
-        }
+        });
     }
 
     /// Calculates how many valid cells (non-NaN) exist in this map, expressed as
@@ -467,9 +486,14 @@ impl DensePhotoMap {
             (mid_x - p.0).powi(2) + (mid_y - p.1).powi(2) <= max_dist_sq
         };
 
-        // Only average interior cells (1..width-1, 1..height-1).
-        for y in 1..self.grid_height - 1 {
-            for x in 1..self.grid_width - 1 {
+        // Only average interior cells (1..width-1, 1..height-1). Every cell is computed
+        // from `self` alone, so the rows of `result` are independent.
+        let (width, height) = (self.grid_width, self.grid_height);
+        crate::rows::for_each_row(&mut result.map_data, 2 * width, |y, row| {
+            if y == 0 || y + 1 >= height {
+                return;
+            }
+            for x in 1..width.saturating_sub(1) {
                 let a1 = self.grid_coordinates(x - 1, y);
                 let a2 = self.grid_coordinates(x + 1, y);
                 let b1 = self.grid_coordinates(x, y - 1);
@@ -481,21 +505,24 @@ impl DensePhotoMap {
                 // If both horizontal neighbors (a1, a2) are valid, average them.
                 // If both vertical neighbors (b1, b2) are valid, average them.
                 // If both sets are valid, average all four.
-                if horizontal && vertical {
-                    let avg_x = (a1.0 + a2.0 + b1.0 + b2.0) / 4.0;
-                    let avg_y = (a1.1 + a2.1 + b1.1 + b2.1) / 4.0;
-                    result.set_grid_coordinates(x, y, avg_x, avg_y);
+                let average = if horizontal && vertical {
+                    Some((
+                        (a1.0 + a2.0 + b1.0 + b2.0) / 4.0,
+                        (a1.1 + a2.1 + b1.1 + b2.1) / 4.0,
+                    ))
                 } else if horizontal {
-                    let avg_x = (a1.0 + a2.0) / 2.0;
-                    let avg_y = (a1.1 + a2.1) / 2.0;
-                    result.set_grid_coordinates(x, y, avg_x, avg_y);
+                    Some(((a1.0 + a2.0) / 2.0, (a1.1 + a2.1) / 2.0))
                 } else if vertical {
-                    let avg_x = (b1.0 + b2.0) / 2.0;
-                    let avg_y = (b1.1 + b2.1) / 2.0;
-                    result.set_grid_coordinates(x, y, avg_x, avg_y);
+                    Some(((b1.0 + b2.0) / 2.0, (b1.1 + b2.1) / 2.0))
+                } else {
+                    None
+                };
+                if let Some((avg_x, avg_y)) = average {
+                    row[2 * x] = avg_x;
+                    row[2 * x + 1] = avg_y;
                 }
             }
-        }
+        });
         result
     }
 

@@ -36,6 +36,9 @@ parallel = ["pixelmap/parallel"]
 # `run` works there and is what `Job` drives underneath, so nothing is lost but the
 # convenience.
 threads = []
+# `Options::gpu`, which runs pixelmap's feature matching and solver on a CUDA device.
+# Needs Rust 1.88; see pixelmap's own `cuda` feature.
+cuda = ["pixelmap/cuda"]
 
 [lib]
 name = "pixelmap_multiview"

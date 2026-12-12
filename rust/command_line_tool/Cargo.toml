@@ -16,6 +16,8 @@ default = ["parallel"]
 parallel = ["pixelmap/parallel"]
 # Exposes the hidden --bench-matchers flag (see pixelmap::matcher_bench).
 bench = ["pixelmap/bench"]
+# Adds --gpu, which runs the solver on a CUDA device.
+cuda = ["pixelmap/cuda"]
 
 [[bin]]
 name = "pixelmap"

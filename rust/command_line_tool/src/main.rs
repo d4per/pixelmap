@@ -43,6 +43,11 @@ struct Args {
     #[arg(long, default_value = "interpolation")]
     base_filename: String,
 
+    /// Run the feature matching and the solver on the first CUDA device.
+    #[cfg(feature = "cuda")]
+    #[arg(long)]
+    gpu: bool,
+
     /// Benchmark the feature matcher's nearest-neighbour backends against each other
     /// and exit, without running the mapping pipeline.
     #[cfg(feature = "bench")]
@@ -74,12 +79,26 @@ fn main() {
 
     // Run the pipeline, reporting each schedule step as it completes. The library itself
     // prints nothing; progress is something the application decides to show.
-    let mapping = Correspondence::builder()
+    #[allow(unused_mut)]
+    let mut builder = Correspondence::builder()
         .quality(args.processing_mode)
-        .seed(seed())
-        .run_with_progress(photo1, photo2, |p| {
-            eprintln!("step {}/{} ({:.0}%)", p.step, p.total, p.fraction() * 100.0);
-        });
+        .seed(seed());
+    #[cfg(feature = "cuda")]
+    if args.gpu {
+        match pixelmap::Gpu::new() {
+            Ok(gpu) => {
+                eprintln!("Solving on {}", gpu.name());
+                builder = builder.gpu(gpu);
+            }
+            Err(error) => {
+                eprintln!("Error: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let mapping = builder.run_with_progress(photo1, photo2, |p| {
+        eprintln!("step {}/{} ({:.0}%)", p.step, p.total, p.fraction() * 100.0);
+    });
 
     let mapping = match mapping {
         Ok(mapping) => mapping,

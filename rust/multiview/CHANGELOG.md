@@ -4,6 +4,16 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- The `cuda` feature and `Options::gpu`, which runs pixelmap on a CUDA device for every
+  pair; see pixelmap's `Builder::gpu`. Five 12 MP photos at `High` took 78 s on the CPU
+  and 19 s on a GTX 1660 Ti. The model differs from the CPU's, as the pair mappings do,
+  but is as good: over five seeds the GPU placed every view each time on a set where the
+  CPU's registration was borderline.
+
 ## 0.2.0 - 2026-11-22
 
 ### Added

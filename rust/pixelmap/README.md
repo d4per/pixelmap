@@ -146,6 +146,7 @@ as `Error::Decode` rather than as a panic.
 | `parallel` | ✅ | Multi-threaded feature matching via rayon. Turn it off for `wasm32-unknown-unknown`, which has no threads to hand out; the matcher falls back to a serial search that produces the same result. |
 | `image` | | `From<image::RgbaImage>` and `From<image::DynamicImage>` for `Photo`, for callers that already decode with the [`image`](https://crates.io/crates/image) crate. |
 | `bench` | | Compiles the matcher benchmark harness. Not part of the pipeline. |
+| `cuda` | | `Gpu` and `Builder::gpu`: runs the feature matching and the solver on an NVIDIA GPU. See [Running on a GPU](#running-on-a-gpu). |
 
 The only default dependency is `rayon`, and with `--no-default-features` there are **no
 dependencies at all**. The crate does no file or
@@ -168,9 +169,43 @@ rustflags = ["-C", "target-cpu=x86-64-v2"]
 lets that loop vectorize properly. `target-cpu=native` doubles the lane count again on an
 AVX2 host, at the cost of a binary that will not run on older hardware.
 
+## Running on a GPU
+
+With the `cuda` feature, the feature matching and the solver run on an NVIDIA GPU
+(compute capability 7.5, Turing, or newer):
+
+```rust,ignore
+let gpu = pixelmap::Gpu::new()?; // the first CUDA device
+let mapping = Correspondence::builder()
+    .quality(Quality::High)
+    .gpu(gpu.clone())
+    .run(photo1, photo2)?;
+```
+
+The kernels ship with the crate as PTX and the CUDA driver is loaded at run time, so
+building needs no CUDA toolkit, and on a machine without a driver or a device `Gpu::new`
+returns `Error::Gpu` rather than failing to start. Opening a device takes most of a
+second; a `Gpu` is cheap to clone and keeps its context and the photos it has uploaded,
+so open one and pass it to every run.
+
+One pair of 12 MP photos, with the device already open, on a GTX 1660 Ti against a
+6-core i7-9750H:
+
+| Quality | CPU | GPU |
+|---------|-----|-----|
+| low     | 0.11 s | 0.03 s |
+| medium  | 0.5–0.7 s | 0.15 s |
+| high    | 1.9 s | 0.47 s |
+| ultra   | 3.5 s | 0.85 s |
+
+The GPU is deterministic like the CPU, the same photos and seed giving the same mapping
+on a given device, but it settles ties between equally scoring candidates differently,
+so its mappings differ from the CPU's while being as good.
+
 ## Minimum supported Rust version
 
-1.80, set by `rayon`, and checked by CI. Treated as a breaking change if raised.
+1.80, set by `rayon`, and checked by CI. Treated as a breaking change if raised. The
+`cuda` feature needs 1.88.
 
 ## License
 

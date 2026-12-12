@@ -1,12 +1,14 @@
 //! The pipeline driver behind [`crate::Correspondence`].
 
+use crate::affine_transform::AffineTransform;
 use crate::circular_feature_descriptor_matcher::{
-    CircularFeatureDescriptorMatcher, DEFAULT_MATCH_STRIDE,
+    CircularFeatureDescriptorMatcher, FeatureMatch, DEFAULT_MATCH_STRIDE,
 };
 use crate::correspondence_mapping_algorithm::CorrespondenceMappingAlgorithm;
 use crate::dense_photo_map::DensePhotoMap;
 use crate::photo::Photo;
 use crate::processing_mode::{IterationParams, MAX_NEIGHBORHOOD_RADIUS};
+use crate::seeds;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -83,6 +85,54 @@ pub struct PixelMapProcessor {
     /// Whether [`Self::iterate`] has run, so that the init solve's map, which is far
     /// rougher than anything after it, is not kept in `history`.
     iterated: bool,
+
+    /// The device the solves run on, if not the CPU.
+    #[cfg(feature = "cuda")]
+    gpu: Option<crate::Gpu>,
+
+    /// The first error the device reported. The step it happened in ends with empty maps,
+    /// and [`crate::Builder`] stops the run with it.
+    #[cfg(feature = "cuda")]
+    gpu_error: Option<crate::Error>,
+}
+
+/// What one solve starts from: the arguments of
+/// [`CorrespondenceMappingAlgorithm::with_scaled`] and the seeds it is given. Both engines
+/// start from the same job.
+pub(crate) struct SolveJob {
+    pub(crate) photo1: Arc<Photo>,
+    pub(crate) photo2: Arc<Photo>,
+    pub(crate) cell_size: usize,
+    pub(crate) radius: usize,
+    pub(crate) seed: u64,
+    pub(crate) seeds: Vec<AffineTransform>,
+}
+
+impl SolveJob {
+    /// The CPU solver for this job, seeded.
+    pub(crate) fn into_cpu(self) -> CorrespondenceMappingAlgorithm {
+        let mut solver = CorrespondenceMappingAlgorithm::with_scaled(
+            self.photo1,
+            self.photo2,
+            self.cell_size,
+            self.radius,
+            self.seed,
+        );
+        solver.push_seeds(self.seeds);
+        solver
+    }
+
+    /// The map of this job's grid with no cell mapped.
+    #[cfg(feature = "cuda")]
+    fn empty_map(&self) -> DensePhotoMap {
+        DensePhotoMap::with_cell_size(
+            self.photo1.clone(),
+            self.photo2.clone(),
+            self.photo1.width.saturating_sub(1) / self.cell_size + 1,
+            self.photo1.height.saturating_sub(1) / self.cell_size + 1,
+            self.cell_size,
+        )
+    }
 }
 
 /// How [`PixelMapProcessor::finish`] treats the cells the final map left empty.
@@ -154,7 +204,23 @@ impl PixelMapProcessor {
             fill_mode: FillMode::Off,
             history: Vec::new(),
             iterated: false,
+            #[cfg(feature = "cuda")]
+            gpu: None,
+            #[cfg(feature = "cuda")]
+            gpu_error: None,
         }
+    }
+
+    /// Runs the solves on `gpu` from now on. The feature matching stays on the CPU.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn set_gpu(&mut self, gpu: crate::Gpu) {
+        self.gpu = Some(gpu);
+    }
+
+    /// The error the device failed with, if it did; see [`Self::gpu_error`].
+    #[cfg(feature = "cuda")]
+    pub(crate) fn take_gpu_error(&mut self) -> Option<crate::Error> {
+        self.gpu_error.take()
     }
 
     /// Sets how [`Self::finish`] fills empty cells. Defaults to [`FillMode::Off`]; the
@@ -274,36 +340,66 @@ impl PixelMapProcessor {
         let photo2scaled = self.scaled(1, width);
 
         // Extract circular feature descriptors and match them across the two images.
-        let pairs = CircularFeatureDescriptorMatcher::match_photos(
-            &photo1scaled,
-            &photo2scaled,
-            10,
-            DEFAULT_MATCH_STRIDE,
-        );
+        let pairs = self.match_photos(&photo1scaled, &photo2scaled);
 
-        // Create new managers for the scaled images.
+        // The solves work on the photos the matches were found in.
         let w = photo1scaled.width;
         let (s1, s2) = (self.scaled(0, w), self.scaled(1, w));
         let (seed1, seed2) = (self.next_seed(), self.next_seed());
         let r = self.init_radius;
-        let mut ocm_manager1 =
-            CorrespondenceMappingAlgorithm::with_scaled(s1.clone(), s2.clone(), 5, r, seed1);
-        let mut ocm_manager2 = CorrespondenceMappingAlgorithm::with_scaled(s2, s1, 5, r, seed2);
+        const INIT_CELL_SIZE: usize = 5;
 
-        // Add the initial matched points.
-        for m in pairs {
+        // Seed both directions from the matches: photo1 → photo2, and the reverse.
+        let (forward, backward) = crate::rows::map_unzip(&pairs, |m| {
+            let (x1, y1, x2, y2) = (m.x1 as f32, m.y1 as f32, m.x2 as f32, m.y2 as f32);
             let vv = -m.angle_delta;
-
-            // Add forward mapping: (photo1 → photo2)
-            ocm_manager1.add_init_point(m.x1 as f32, m.y1 as f32, m.x2 as f32, m.y2 as f32, vv);
-
-            // Add reverse mapping: (photo2 → photo1)
-            ocm_manager2.add_init_point(m.x2 as f32, m.y2 as f32, m.x1 as f32, m.y1 as f32, -vv);
-        }
+            (
+                seeds::from_match(x1, y1, x2, y2, vv, INIT_CELL_SIZE),
+                seeds::from_match(x2, y2, x1, y1, -vv, INIT_CELL_SIZE),
+            )
+        });
+        drop(pairs);
+        let forward = SolveJob {
+            photo1: s1.clone(),
+            photo2: s2.clone(),
+            cell_size: INIT_CELL_SIZE,
+            radius: r,
+            seed: seed1,
+            seeds: forward,
+        };
+        let backward = SolveJob {
+            photo1: s2,
+            photo2: s1,
+            cell_size: INIT_CELL_SIZE,
+            radius: r,
+            seed: seed2,
+            seeds: backward,
+        };
 
         self.step_started();
         self.total_comparisons = 0;
-        self.solve(ocm_manager1, ocm_manager2);
+        self.solve(forward, backward);
+    }
+
+    /// The feature matches the init solve is seeded from, found on the device if there is
+    /// one. A device failure leaves no matches, and is kept for [`crate::Builder`].
+    fn match_photos(&mut self, photo1: &Arc<Photo>, photo2: &Arc<Photo>) -> Vec<FeatureMatch> {
+        const CIRCLE_RADIUS: usize = 10;
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = &self.gpu {
+            let found =
+                crate::cuda::match_photos(gpu, photo1, photo2, CIRCLE_RADIUS, DEFAULT_MATCH_STRIDE);
+            return found.unwrap_or_else(|e| {
+                self.gpu_error.get_or_insert(e);
+                Vec::new()
+            });
+        }
+        CircularFeatureDescriptorMatcher::match_photos(
+            photo1,
+            photo2,
+            CIRCLE_RADIUS,
+            DEFAULT_MATCH_STRIDE,
+        )
     }
 
     /// Returns the total number of comparisons made so far by the two correspondence managers.
@@ -356,26 +452,26 @@ impl PixelMapProcessor {
         // Re-initialize managers with the smoothed maps.
         let (s1, s2) = (self.scaled(0, photo_width), self.scaled(1, photo_width));
         let (seed1, seed2) = (self.next_seed(), self.next_seed());
-        let mut ocm_manager1 = CorrespondenceMappingAlgorithm::with_scaled(
-            s1.clone(),
-            s2.clone(),
-            grid_cell_size,
-            neighborhood_radius,
-            seed1,
-        );
-        let mut ocm_manager2 = CorrespondenceMappingAlgorithm::with_scaled(
-            s2,
-            s1,
-            grid_cell_size,
-            neighborhood_radius,
-            seed2,
-        );
-        ocm_manager1.init_from_photomapping(&pm1_smooth);
-        ocm_manager2.init_from_photomapping(&pm2_smooth);
+        let forward = SolveJob {
+            seeds: seeds::from_photomapping(&pm1_smooth, s1.width, grid_cell_size),
+            photo1: s1.clone(),
+            photo2: s2.clone(),
+            cell_size: grid_cell_size,
+            radius: neighborhood_radius,
+            seed: seed1,
+        };
+        let backward = SolveJob {
+            seeds: seeds::from_photomapping(&pm2_smooth, s2.width, grid_cell_size),
+            photo1: s2,
+            photo2: s1,
+            cell_size: grid_cell_size,
+            radius: neighborhood_radius,
+            seed: seed2,
+        };
 
         drop((pm1, pm2, pm1_smooth, pm2_smooth));
         self.step_started();
-        self.solve(ocm_manager1, ocm_manager2);
+        self.solve(forward, backward);
     }
 
     /// Copies of [`Self::maps`].
@@ -388,13 +484,26 @@ impl PixelMapProcessor {
             .expect("PixelMapProcessor::init must run before the maps are used")
     }
 
-    /// Runs both solvers to completion, counts their comparisons, and keeps their maps.
-    /// The solvers themselves are dropped here; see [`Self::maps`].
-    fn solve(
-        &mut self,
-        mut forward: CorrespondenceMappingAlgorithm,
-        mut backward: CorrespondenceMappingAlgorithm,
-    ) {
+    /// Runs both solves to completion, on the device if there is one, counts their
+    /// comparisons, and keeps their maps. The solvers themselves are dropped here; see
+    /// [`Self::maps`].
+    fn solve(&mut self, forward: SolveJob, backward: SolveJob) {
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = &self.gpu {
+            let empty = (forward.empty_map(), backward.empty_map());
+            match crate::cuda::solve_pair(gpu, forward, backward) {
+                Ok((f, b)) => {
+                    self.total_comparisons += f.comparisons + b.comparisons;
+                    self.maps = Some((f.map, b.map));
+                }
+                Err(e) => {
+                    self.gpu_error.get_or_insert(e);
+                    self.maps = Some(empty);
+                }
+            }
+            return;
+        }
+        let (mut forward, mut backward) = (forward.into_cpu(), backward.into_cpu());
         run_both(&mut forward, &mut backward);
         self.total_comparisons += forward.total_comparisons() + backward.total_comparisons();
         self.maps = Some((forward.get_photo_mapping(), backward.get_photo_mapping()));

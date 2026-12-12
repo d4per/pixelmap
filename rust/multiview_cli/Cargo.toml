@@ -20,6 +20,8 @@ default = ["parallel", "threads"]
 parallel = ["pixelmap_multiview/parallel", "pixelmap/parallel"]
 # `Job`, which `--cancel-after` runs the reconstruction on so it can be stopped partway.
 threads = ["pixelmap_multiview/threads"]
+# Adds --gpu, which runs pixelmap on a CUDA device.
+cuda = ["pixelmap_multiview/cuda", "pixelmap/cuda"]
 
 [[bin]]
 name = "pixelmap-multiview"

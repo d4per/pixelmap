@@ -128,6 +128,13 @@ impl KdTree {
         Some(best)
     }
 
+    /// The points in tree order and the split axis of every node, as the CUDA search
+    /// reads them: the node whose pivot is `points[i]` splits along `axes[i]`.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn parts(&self) -> (&[Point], &[u8]) {
+        (&self.points, &self.axes)
+    }
+
     /// How many points the tree holds: one per distinct key, see [`dedup_keys`].
     #[allow(dead_code)] // Used by tests and by `matcher_bench`.
     pub(crate) fn len(&self) -> usize {

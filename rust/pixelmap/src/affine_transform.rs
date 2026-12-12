@@ -11,7 +11,11 @@
 ///   X = (dx * a11) + (dy * a12) + translate_x;
 ///   Y = (dx * a21) + (dy * a22) + translate_y;
 /// ```
+///
+/// `#[repr(C)]`: the CUDA solver uploads seeds as they are, as `struct Seed` of
+/// `cuda/kernels/solver.cuh`.
 #[derive(Debug, Copy, Clone, PartialEq)]
+#[repr(C)]
 pub struct AffineTransform {
     /// Integer reference x-coordinate (the "origin" in the input space).
     pub origin_x: u16,

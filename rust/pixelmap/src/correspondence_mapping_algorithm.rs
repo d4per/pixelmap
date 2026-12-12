@@ -5,6 +5,8 @@ use crate::correspondence_scoring::{CorrespondenceScoring, FixedTransform, Sampl
 use crate::dense_photo_map::DensePhotoMap;
 use crate::photo::Photo;
 use crate::rng::Rng;
+#[cfg(test)]
+use crate::seeds;
 use std::sync::Arc;
 
 /// How far a cell's score has to drop over one pass before the cell passes its transform
@@ -219,7 +221,7 @@ fn run_band(ctx: &PassContext, band: Band) -> Vec<(u32, f32)> {
         // where it lands in `photo2`, never its origin, so this can be decided up
         // front.
         //
-        // A transform can sit one cell past the grid: `init_from_photomapping`
+        // A transform can sit one cell past the grid: `seeds::from_photomapping`
         // rounds to the nearest grid node, and when a step works at a lower width
         // than the map it starts from, the map's last column or row rounds up to a
         // node at the photo's far edge. There is no cell there to compete for.
@@ -487,33 +489,30 @@ impl CorrespondenceMappingAlgorithm {
     }
 
     /// Adds a new transform to the queue, deriving rotation from the given `angle`.
-    /// The transform is then "snapped" to a corresponding grid coordinate.
+    /// The transform is then "snapped" to a corresponding grid coordinate; see
+    /// [`seeds::from_match`].
     ///
     /// # Parameters
     /// - `x1, y1`: Origin coordinates in `photo1`.
     /// - `x2, y2`: Target coordinates in `photo2`.
     /// - `angle`: Rotation angle (in radians) around `(x1, y1)`.
+    #[cfg(test)]
     pub fn add_init_point(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, angle: f32) {
-        let s = f32::sin(angle);
-        let c = f32::cos(angle);
+        self.push_seed(seeds::from_match(
+            x1,
+            y1,
+            x2,
+            y2,
+            angle,
+            self.grid_cell_size,
+        ));
+    }
 
-        // Create an affine transform from x1,y1 to x2,y2 with rotation.
-        let cm = AffineTransform {
-            origin_x: x1 as u16,
-            origin_y: y1 as u16,
-            translate_x: x2,
-            translate_y: y2,
-            a11: c,
-            a12: -s,
-            a21: s,
-            a22: c,
-        };
-        // Snap transform to the nearest grid cell.
-        let snap_to_grid_cm = cm.extrapolate_mapping(
-            (x1 as usize / self.grid_cell_size * self.grid_cell_size) as u16,
-            (y1 as usize / self.grid_cell_size * self.grid_cell_size) as u16,
-        );
-        self.push_seed(snap_to_grid_cm);
+    /// Queues `seeds`, in order, for the next pass to score.
+    pub(crate) fn push_seeds(&mut self, seeds: impl IntoIterator<Item = AffineTransform>) {
+        for cm in seeds {
+            self.push_seed(cm);
+        }
     }
 
     /// Queues `cm` as it is, for the next pass to score.
@@ -525,73 +524,6 @@ impl CorrespondenceMappingAlgorithm {
             origin_x: cm.origin_x,
             origin_y: cm.origin_y,
         });
-    }
-
-    /// Initializes the queue with transforms derived from an existing [DensePhotoMap].
-    /// This allows the algorithm to continue refining a previously computed mapping.
-    ///
-    /// # Parameters
-    /// - `pm`: A [`DensePhotoMap`] containing approximate mappings from `photo1` to `photo2`.
-    pub fn init_from_photomapping(&mut self, pm: &DensePhotoMap) {
-        let pm_grid_cell_size = pm.grid_cell_size();
-
-        // For each cell in the DensePhotoMap, create an AffineTransform
-        // and push it into the queue for refinement.
-        for y in 0..pm.grid_height {
-            for x in 0..pm.grid_width {
-                let (x2a, y2a) = pm.grid_coordinates(x, y);
-                if x2a.is_nan() {
-                    continue;
-                }
-                // Compute the origin in the scaled photo1.
-                let x1 = f32::round(
-                    ((x * pm_grid_cell_size * self.photo1.width) as f32) / pm.photo1.width as f32,
-                ) as usize;
-                let y1 = f32::round(
-                    ((y * pm_grid_cell_size * self.photo1.width) as f32) / pm.photo1.width as f32,
-                ) as usize;
-
-                // Compute the mapped position in scaled photo2.
-                let x2 = x2a * self.photo1.width as f32 / pm.photo1.width as f32;
-                let y2 = y2a * self.photo1.width as f32 / pm.photo1.width as f32;
-
-                let mut cm = AffineTransform {
-                    origin_x: x1 as u16,
-                    origin_y: y1 as u16,
-                    translate_x: x2,
-                    translate_y: y2,
-                    a11: 1.0,
-                    a12: 0.0,
-                    a21: 0.0,
-                    a22: 1.0,
-                };
-
-                // Approximate local scaling from neighbors (left/up).
-                if x > 0 {
-                    let (left_x, left_y) = pm.grid_coordinates(x - 1, y);
-                    if !left_x.is_nan() {
-                        cm.a11 = (x2a - left_x) / pm_grid_cell_size as f32;
-                        cm.a21 = (y2a - left_y) / pm_grid_cell_size as f32;
-                    }
-                }
-                if y > 0 {
-                    let (up_x, up_y) = pm.grid_coordinates(x, y - 1);
-                    if !up_x.is_nan() {
-                        cm.a22 = (y2a - up_y) / pm_grid_cell_size as f32;
-                        cm.a12 = (x2a - up_x) / pm_grid_cell_size as f32;
-                    }
-                }
-
-                // Snap the transform to the nearest grid coordinates.
-                let snap_to_grid_x = f32::round(x1 as f32 / self.grid_cell_size as f32) as usize
-                    * self.grid_cell_size;
-                let snap_to_grid_y = f32::round(y1 as f32 / self.grid_cell_size as f32) as usize
-                    * self.grid_cell_size;
-                let snap_to_grid_cm =
-                    cm.extrapolate_mapping(snap_to_grid_x as u16, snap_to_grid_y as u16);
-                self.push_seed(snap_to_grid_cm);
-            }
-        }
     }
 
     /// Runs one pass: scores every queued transform against its grid cell, then lets the
@@ -844,13 +776,51 @@ impl CorrespondenceMappingAlgorithm {
     }
 }
 
+/// Views into the solver for the GPU solver's tests, which hold it to the CPU's passes.
+#[cfg(all(test, feature = "cuda"))]
+impl CorrespondenceMappingAlgorithm {
+    /// One pass, exactly as [`Self::run_until_done`] runs it. True if the queue is empty
+    /// afterwards.
+    pub(crate) fn pass_for_tests(&mut self) -> bool {
+        self.order_queue_by_tile();
+        self.run_queue()
+    }
+
+    /// Every cell's transform and score, row by row.
+    pub(crate) fn cells_for_tests(&self) -> Vec<(Option<AffineTransform>, f32)> {
+        let grid = &self.ac_grid;
+        (0..grid.get_grid_height())
+            .flat_map(|y| (0..grid.get_grid_width()).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let square = grid.get_grid_square(x, y);
+                (square.get_affine_transform(), square.get_score())
+            })
+            .collect()
+    }
+
+    /// The queued candidates, resolved, each with the cell of the transform it descends
+    /// from.
+    pub(crate) fn queue_for_tests(&self) -> Vec<(usize, AffineTransform)> {
+        let gw = self.ac_grid.get_grid_width();
+        self.queue
+            .iter()
+            .map(|&e| {
+                let p = &self.parents[e.parent as usize];
+                let cs = self.grid_cell_size;
+                let cell = p.origin_x as usize / cs + p.origin_y as usize / cs * gw;
+                (cell, resolve(&self.parents, e))
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const WIDTH: usize = 120;
-    const HEIGHT: usize = 90;
-    const SHIFT: usize = 4;
+    pub(crate) const WIDTH: usize = 120;
+    pub(crate) const HEIGHT: usize = 90;
+    pub(crate) const SHIFT: usize = 4;
 
     /// Two windows onto one noisy texture, the second `SHIFT` pixels further along both
     /// axes, so what the first shows at `(x, y)` sits at `(x - SHIFT, y - SHIFT)` in the
@@ -858,7 +828,7 @@ mod tests {
     ///
     /// The second window gets a little noise of its own, as two real photos would have,
     /// so that even the true mapping does not score a perfect zero.
-    fn shifted_pair() -> (Photo, Photo) {
+    pub(crate) fn shifted_pair() -> (Photo, Photo) {
         let (bw, bh) = (WIDTH + SHIFT, HEIGHT + SHIFT);
         let mut rng = Rng::seed_from_u64(0x7E57_0FF5_9121);
         let mut base = Vec::with_capacity(bw * bh * 4);

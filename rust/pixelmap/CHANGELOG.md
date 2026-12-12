@@ -4,6 +4,26 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- The `cuda` feature: `Gpu`, a CUDA device, and `Builder::gpu`, which runs the feature
+  matching and the solver on it, about four times as fast as the CPU from `Medium` up
+  (one 12 MP pair at `High`: 1.9 s → 0.47 s on a GTX 1660 Ti). The kernels ship as PTX
+  and the driver is loaded at run time, so the build needs no CUDA toolkit; without a
+  device, `Gpu::new` returns the new `Error::Gpu`. GPU mappings are deterministic per
+  seed and as good as the CPU's, but not identical to them, since the GPU settles ties
+  between equally scoring candidates differently. The feature needs Rust 1.88; the
+  default build stays at 1.80.
+- With the `bench` feature, `PIXELMAP_GPU=1` runs on the first CUDA device.
+
+### Changed
+
+- Photo scaling, outlier removal, smoothing and seeding between steps are faster: the
+  scaling sums rows before columns, and the rest runs row by row in parallel with the
+  `parallel` feature. Mappings are unchanged, bit for bit.
+
 ## 0.4.2 - 2026-11-22
 
 ### Fixed

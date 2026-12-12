@@ -276,8 +276,8 @@ pub fn compute(
     )
 }
 
-/// [`compute`], with the pixelmap settings of `options`: its quality, seed and
-/// neighborhood radii. The rest of `options` is for the later stages and is ignored here.
+/// [`compute`], with the pixelmap settings of `options`: its quality, seed,
+/// neighborhood radii and, with the `cuda` feature, device. The rest of `options` is for the later stages and is ignored here.
 ///
 /// # Errors
 /// [`Error::Correspondence`] if pixelmap rejects a pair; [`Error::Cancelled`].
@@ -303,6 +303,10 @@ pub fn compute_with_options(
         }
         if let Some(radius) = options.init_neighborhood_radius {
             builder = builder.init_neighborhood_radius(radius);
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = &options.gpu {
+            builder = builder.gpu(gpu.clone());
         }
         let mapping = builder
             .run_with_control(
