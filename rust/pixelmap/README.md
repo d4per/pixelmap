@@ -146,6 +146,7 @@ as `Error::Decode` rather than as a panic.
 | `parallel` | ✅ | Multi-threaded feature matching via rayon. Turn it off for `wasm32-unknown-unknown`, which has no threads to hand out; the matcher falls back to a serial search that produces the same result. |
 | `image` | | `From<image::RgbaImage>` and `From<image::DynamicImage>` for `Photo`, for callers that already decode with the [`image`](https://crates.io/crates/image) crate. |
 | `bench` | | Compiles the matcher benchmark harness. Not part of the pipeline. |
+| `cuda` | | `Gpu` and `Builder::gpu`: runs the feature matching and the solver on an NVIDIA GPU. See [Running on a GPU](#running-on-a-gpu). |
 
 The only default dependency is `rayon`, and with `--no-default-features` there are **no
 dependencies at all**. The crate does no file or
@@ -168,9 +169,56 @@ rustflags = ["-C", "target-cpu=x86-64-v2"]
 lets that loop vectorize properly. `target-cpu=native` doubles the lane count again on an
 AVX2 host, at the cost of a binary that will not run on older hardware.
 
+## Running on a GPU
+
+With the `cuda` feature, the feature matching and the solver run on an NVIDIA GPU of
+compute capability 7.5 (Turing: GTX 16xx, RTX 20xx, T4) or newer, with a driver for
+CUDA 12.0 or newer (525.60 or newer on Linux, 527.41 on Windows), on Linux, Windows or
+WSL2:
+
+```rust,ignore
+let gpu = pixelmap::Gpu::new()?; // the first CUDA device
+let mapping = Correspondence::builder()
+    .quality(Quality::High)
+    .gpu(gpu.clone())
+    .run(photo1, photo2)?;
+```
+
+The kernels ship with the crate as PTX and the CUDA driver is loaded at run time, so
+building needs no CUDA toolkit, and on a machine without a driver or a device `Gpu::new`
+returns `Error::Gpu` rather than failing to start, as it does for a driver or device
+older than the above. Opening a device takes most of a
+second; a `Gpu` is cheap to clone and keeps its context, so open one and pass it to every
+run. Everything between the solves of a run stays on the device too: the maps one step
+ends with become the next step's seeds there.
+
+Runs that share photos, such as every pair of a set of photos, can also share a
+`PhotoCache` through `Builder::photo_cache`. Each photo is then scaled to each working
+width once rather than once per run, and on a GPU uploaded once as well, which takes about
+a fifth off each pair there. The cache does not change the mapping, on either engine.
+
+One pair of 12 MP photos, with the device already open, on a GTX 1660 Ti against a
+6-core i7-9750H, the laptop in its performance power mode:
+
+| Quality | CPU | GPU |
+|---------|-----|-----|
+| low     | 0.12 s | 0.02 s |
+| medium  | 0.51 s | 0.06 s |
+| high    | 2.0 s | 0.24 s |
+| ultra   | 4.0 s | 0.40 s |
+
+In a power-saving mode the GPU runs take 20–40% longer: the host's share of the work,
+launching kernels and scaling photos, comes in short bursts that idle cores run at a low
+clock.
+
+The GPU is deterministic like the CPU, the same photos and seed giving the same mapping
+on a given device, but it settles ties between equally scoring candidates differently,
+so its mappings differ from the CPU's while being as good.
+
 ## Minimum supported Rust version
 
-1.80, set by `rayon`, and checked by CI. Treated as a breaking change if raised.
+1.80, set by `rayon`, and checked by CI. Treated as a breaking change if raised. The
+`cuda` feature needs 1.88.
 
 ## License
 

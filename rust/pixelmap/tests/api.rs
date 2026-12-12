@@ -471,6 +471,36 @@ fn concurrent_runs_do_not_influence_each_other() {
     }
 }
 
+/// Runs `builder` on `a`→`b`, `b`→`a` and `a`→`b` again, the photos shared, once without
+/// a photo cache and once with one cache for all three, so that the later runs take every
+/// working copy from it; returns both sets of forward maps.
+fn with_and_without_a_photo_cache(
+    builder: pixelmap::Builder,
+    a: Photo,
+    b: Photo,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let (a, b) = (Arc::new(a), Arc::new(b));
+    let cache = pixelmap::PhotoCache::new(usize::MAX);
+    let runs = |builder: &pixelmap::Builder| {
+        [(&a, &b), (&b, &a), (&a, &b)]
+            .map(|(p, q)| {
+                let mapping = builder.clone().run(p.clone(), q.clone()).unwrap();
+                mapping.forward().serialize()
+            })
+            .to_vec()
+    };
+    (runs(&builder), runs(&builder.clone().photo_cache(&cache)))
+}
+
+/// A shared photo cache saves work but changes nothing.
+#[test]
+fn a_photo_cache_does_not_change_the_mapping() {
+    let (a, b) = shifted_pair(200, 150, 5, 2);
+    let builder = Correspondence::builder().quality(Quality::Medium).seed(9);
+    let (without, with) = with_and_without_a_photo_cache(builder, a, b);
+    assert_eq!(without, with);
+}
+
 /// A round trip through the serialization format must preserve every mapped coordinate.
 #[test]
 fn serialization_round_trips() {
@@ -1040,4 +1070,88 @@ fn a_schedule_radius_beyond_the_maximum_is_rejected() {
 #[test]
 fn the_maximum_neighborhood_radius_runs() {
     low_run(|b| b.neighborhood_radius(pixelmap::MAX_NEIGHBORHOOD_RADIUS));
+}
+
+/// The CUDA engine, through the public API. Each test passes trivially, with a note,
+/// where there is no device.
+#[cfg(feature = "cuda")]
+mod gpu {
+    use super::*;
+    use pixelmap::Gpu;
+
+    fn device() -> Option<Gpu> {
+        match Gpu::new() {
+            Ok(gpu) => Some(gpu),
+            Err(e) => {
+                eprintln!("skipped, no usable CUDA device: {e}");
+                None
+            }
+        }
+    }
+
+    fn run_on(gpu: &Gpu, photo1: Photo, photo2: Photo, seed: u64) -> Correspondence {
+        Correspondence::builder()
+            .quality(Quality::Low)
+            .seed(seed)
+            .gpu(gpu.clone())
+            .run(photo1, photo2)
+            .expect("synthetic photos are valid input")
+    }
+
+    /// A shared photo cache changes nothing on the device either, where it also keeps
+    /// the copies uploaded.
+    #[test]
+    fn a_photo_cache_does_not_change_the_gpus_mapping() {
+        let Some(gpu) = device() else { return };
+        let (a, b) = shifted_pair(200, 150, 5, 2);
+        let builder = Correspondence::builder()
+            .quality(Quality::Medium)
+            .seed(9)
+            .gpu(gpu);
+        let (without, with) = with_and_without_a_photo_cache(builder, a, b);
+        assert_eq!(without, with);
+    }
+
+    /// The headline claim holds on the device: a known translation comes back.
+    #[test]
+    fn the_gpu_recovers_a_known_translation() {
+        let Some(gpu) = device() else { return };
+        let (photo1, photo2) = shifted_pair(420, 300, 6, 3);
+        let mapping = run_on(&gpu, photo1, photo2, DEFAULT_SEED);
+        let (mut sum_dx, mut sum_dy, mut mapped, mut sampled) = (0.0f64, 0.0f64, 0usize, 0usize);
+        for y in (0..300).step_by(3) {
+            for x in (0..420).step_by(3) {
+                sampled += 1;
+                if let Some((mx, my)) = mapping.lookup(x as f32, y as f32) {
+                    sum_dx += (mx - x as f32) as f64;
+                    sum_dy += (my - y as f32) as f64;
+                    mapped += 1;
+                }
+            }
+        }
+        assert!(
+            mapped * 10 > sampled * 8,
+            "only {mapped} of {sampled} mapped"
+        );
+        let (dx, dy) = (sum_dx / mapped as f64, sum_dy / mapped as f64);
+        assert!(
+            (dx + 6.0).abs() < 0.5 && (dy + 3.0).abs() < 0.5,
+            "recovered ({dx:.2}, {dy:.2})"
+        );
+        assert!(mapping.comparisons() > 0);
+    }
+
+    /// Reproducibility holds on the device too, although its threads finish in a
+    /// different order every run.
+    #[test]
+    fn the_gpu_reproduces_its_mapping() {
+        let Some(gpu) = device() else { return };
+        let (a1, b1) = shifted_pair(200, 150, 5, 2);
+        let (a2, b2) = shifted_pair(200, 150, 5, 2);
+        assert_eq!(
+            run_on(&gpu, a1, b1, 4242).forward().serialize(),
+            run_on(&gpu, a2, b2, 4242).forward().serialize(),
+            "identical inputs and seed produced different mappings"
+        );
+    }
 }

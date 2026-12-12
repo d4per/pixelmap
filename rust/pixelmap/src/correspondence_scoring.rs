@@ -118,6 +118,24 @@ impl FixedTransform {
             base_y: ((cm.translate_y * 65536.0) as i32).wrapping_add(HALF),
         }
     }
+
+    /// The transform as the CUDA kernels read it (`struct Fixed` in `scoring.cuh`): the
+    /// origin packed as `x | y << 16`, the six walk constants, and a pad word to make it
+    /// 32 bytes.
+    #[cfg(feature = "cuda")]
+    #[cfg_attr(not(test), allow(dead_code))] // Until the GPU solver uploads its seeds.
+    pub(crate) fn to_words(self) -> [i32; 8] {
+        [
+            (self.origin_x as u32 | (self.origin_y as u32) << 16) as i32,
+            self.step_x,
+            self.step_y,
+            self.col_x,
+            self.col_y,
+            self.base_x,
+            self.base_y,
+            0,
+        ]
+    }
 }
 
 /// The `CorrespondenceScoring` struct is responsible for evaluating the similarity between two photos
@@ -440,6 +458,18 @@ impl CorrespondenceScoring {
         s.offered = if fully_inside { out } else { offered };
     }
 
+    /// The disc table as the CUDA kernels read it (`struct Disc` in `scoring.cuh`): every
+    /// pixel of a full disc as `(dy << 16) | (dx & 0xffff)`, in the order of `disc_dx`.
+    #[cfg(feature = "cuda")]
+    #[cfg_attr(not(test), allow(dead_code))] // Until the GPU solver uploads its disc.
+    pub(crate) fn packed_disc(&self) -> Vec<i32> {
+        self.disc_dx
+            .iter()
+            .zip(&self.disc_dy)
+            .map(|(&dx, &dy)| (dy << 16) | (dx & 0xffff))
+            .collect()
+    }
+
     /// [`Self::resolve_disc`] of an [`AffineTransform`], for the tests.
     #[cfg(test)]
     fn resolve_disc_inner(&self, cm: &AffineTransform, s: &mut Samples, allow_fast: bool) {
@@ -561,15 +591,15 @@ impl CorrespondenceScoring {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Deterministic xorshift, so a failure is reproducible without pulling `rand` into
     /// the test.
-    struct Rng(u64);
+    pub(crate) struct Rng(pub(crate) u64);
 
     impl Rng {
-        fn next_u32(&mut self) -> u32 {
+        pub(crate) fn next_u32(&mut self) -> u32 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
@@ -577,12 +607,12 @@ mod tests {
         }
 
         /// Uniform in `[lo, hi)`.
-        fn f32_in(&mut self, lo: f32, hi: f32) -> f32 {
+        pub(crate) fn f32_in(&mut self, lo: f32, hi: f32) -> f32 {
             lo + (self.next_u32() as f32 / u32::MAX as f32) * (hi - lo)
         }
     }
 
-    fn noise_photo(width: usize, height: usize, seed: u64) -> Arc<Photo> {
+    pub(crate) fn noise_photo(width: usize, height: usize, seed: u64) -> Arc<Photo> {
         let mut rng = Rng(seed);
         let mut img_data = vec![0u8; width * height * 4];
         for px in img_data.chunks_exact_mut(4) {
@@ -606,7 +636,12 @@ mod tests {
     /// Random transforms spanning the range the solver actually produces: origins over
     /// the whole grid including the edges, translations that push part of the disc off
     /// `photo2`, and rotations/scales inside `is_scale_valid(4.0)`.
-    fn random_transforms(w: usize, h: usize, count: usize, seed: u64) -> Vec<AffineTransform> {
+    pub(crate) fn random_transforms(
+        w: usize,
+        h: usize,
+        count: usize,
+        seed: u64,
+    ) -> Vec<AffineTransform> {
         let mut rng = Rng(seed);
         (0..count)
             .map(|_| {

@@ -58,6 +58,15 @@ impl CircularFeatureGrid {
     }
 }
 
+/// How far each row of a descriptor disc of `radius` reaches either side of the centre,
+/// from the top row down: `2 * radius + 1` half-widths.
+pub(crate) fn row_half_widths(radius: usize) -> Vec<isize> {
+    let radius = radius as isize;
+    (-radius..=radius)
+        .map(|dy| (((radius * radius) as f64 - (dy * dy) as f64).sqrt().round()) as isize)
+        .collect()
+}
+
 /// Computes the descriptors of one image a row at a time, without storing the grid.
 ///
 /// Every row is independent of every other — the sliding sums are re-seeded at the start
@@ -83,9 +92,7 @@ impl<'a> DescriptorRows<'a> {
 
     fn with_size(photo: &'a Photo, width: usize, height: usize, circle_radius: usize) -> Self {
         let radius = circle_radius as isize;
-        let row_half_width = (-radius..=radius)
-            .map(|dy| (((radius * radius) as f64 - (dy * dy) as f64).sqrt().round()) as isize)
-            .collect();
+        let row_half_width = row_half_widths(circle_radius);
         DescriptorRows {
             data: &photo.img_data,
             width,

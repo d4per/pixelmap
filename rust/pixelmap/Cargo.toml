@@ -1,6 +1,6 @@
 [package]
 name = "pixelmap"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Dense image correspondence by swarm-inspired iterative refinement of an affine correspondence grid (the PIXELMAP framework)"
@@ -26,9 +26,25 @@ rayon = { version = "1.10", optional = true }
 # Upper-bounded: image 0.25.10 depends on a `zune-core` release that does not exist.
 image = { version = ">=0.25, <0.25.10", optional = true, default-features = false }
 
+# The optional CUDA engine; see the `cuda` feature. Loaded at run time, so building with
+# the feature needs no CUDA toolkit, and running needs only the driver, for CUDA 12.0 or
+# newer (`Gpu::new` checks; the solver's graphs use 12.0's `_v2` calls). The kernels ship
+# as committed PTX (`src/cuda/ptx`); `nvrtc` is only for its `Ptx` type and is never called.
+# Needs Rust 1.88 (through libloading); the crate's 1.80 MSRV holds without the feature.
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "dynamic-loading",
+    "cuda-12080",
+] }
+
 [features]
 default = ["parallel"]
 parallel = ["dep:rayon"]
+# Runs the feature matcher and the solver on an NVIDIA GPU, through `Gpu` and
+# `Builder::gpu`. The default build is unaffected.
+cuda = ["dep:cudarc"]
 # `From<image::RgbaImage>` and `From<image::DynamicImage>` for `Photo`.
 image = ["dep:image"]
 # Compiles `matcher_bench`, used to tune the match stride and to re-check the

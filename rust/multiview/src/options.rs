@@ -99,6 +99,10 @@ pub struct Options {
     /// [`Self::neighborhood_radius`], and then to pixelmap's default. See
     /// [`Builder::init_neighborhood_radius`](pixelmap::Builder::init_neighborhood_radius).
     pub init_neighborhood_radius: Option<usize>,
+    /// The CUDA device pixelmap runs each pair on, or `None` for the CPU. See
+    /// [`Builder::gpu`](pixelmap::Builder::gpu).
+    #[cfg(feature = "cuda")]
+    pub gpu: Option<pixelmap::Gpu>,
 }
 
 impl Default for Options {
@@ -111,6 +115,8 @@ impl Default for Options {
             max_texture_size: DEFAULT_MAX_TEXTURE_SIZE,
             neighborhood_radius: None,
             init_neighborhood_radius: None,
+            #[cfg(feature = "cuda")]
+            gpu: None,
         }
     }
 }
@@ -177,6 +183,23 @@ impl Options {
     /// If `radius` is 0 or above [`MAX_NEIGHBORHOOD_RADIUS`].
     pub fn init_neighborhood_radius(mut self, radius: impl Into<Option<usize>>) -> Self {
         self.init_neighborhood_radius = radius.into().map(checked_radius);
+        self
+    }
+
+    /// Runs pixelmap's feature matching and solver for every pair on `gpu`; `None` goes
+    /// back to the CPU. One device serves the whole run, so its context and the kernels
+    /// are set up once rather than once per pair. Two pairs are mapped at a time, which
+    /// keeps the device busier, and they share the scaled photos, which the device then
+    /// holds too: up to 1 GiB of them, on the host and on the device each.
+    ///
+    /// The GPU's mappings are as good as the CPU's but not identical to them, since the
+    /// two settle ties between equally scoring candidates differently; the model differs
+    /// accordingly. A given seed still gives the same model on the same device.
+    ///
+    /// Available with the `cuda` feature.
+    #[cfg(feature = "cuda")]
+    pub fn gpu(mut self, gpu: impl Into<Option<pixelmap::Gpu>>) -> Self {
+        self.gpu = gpu.into();
         self
     }
 

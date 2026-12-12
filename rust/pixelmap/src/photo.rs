@@ -236,23 +236,40 @@ impl Photo {
         // once per output pixel.
         let columns: Vec<(usize, usize)> = (0..new_width).map(|x| span(x, self.width)).collect();
 
-        // Each output pixel is the plain average of its source block, RGBA alike.
-        let fill_row = |new_y: usize, out: &mut [u8]| {
+        // Each output pixel is the plain average of its source block, RGBA alike. The block
+        // is a rectangle, so its sum is computed in two passes: first, per output row, the
+        // column sums of the source rows it covers, a plain add over whole rows; then, per
+        // output pixel, the sum of its columns' sums. Integer sums do not depend on their
+        // order, so this is the very average a pixel-by-pixel sum gives, at a fraction of
+        // the cost. `sums` is scratch, one per thread.
+        let row_len = self.width * 4;
+        let fill_row = |new_y: usize, out: &mut [u8], sums: &mut Vec<u32>| {
             let (y_start, y_end) = span(new_y, self.height);
+            sums.clear();
+            sums.resize(row_len, 0);
+            for row in self.img_data[y_start * row_len..(y_end + 1) * row_len].chunks_exact(row_len)
+            {
+                for (sum, &value) in sums.iter_mut().zip(row) {
+                    *sum += value as u32;
+                }
+            }
+            let rows = (y_end - y_start + 1) as u32;
             for (pixel, &(x_start, x_end)) in out.chunks_exact_mut(4).zip(&columns) {
                 let mut total = [0u32; 4];
-                for orig_y in y_start..=y_end {
-                    let row = orig_y * self.width;
-                    let block = &self.img_data[(row + x_start) * 4..(row + x_end + 1) * 4];
-                    for source in block.chunks_exact(4) {
-                        for c in 0..4 {
-                            total[c] += source[c] as u32;
-                        }
+                for column in sums[x_start * 4..(x_end + 1) * 4].chunks_exact(4) {
+                    for c in 0..4 {
+                        total[c] += column[c];
                     }
                 }
-                let pixel_count = ((y_end - y_start + 1) * (x_end - x_start + 1)) as u32;
+                // The integer average, by a division in `f64`, which vectorizes where an
+                // integer division does not, and gives the same result: the average is at
+                // most 255, so a quotient that is not a whole number lies at least
+                // `1 / pixel_count >= 2^-32` from one, while the correctly rounded `f64`
+                // quotient is off by at most `255 * 2^-53`, and a whole number comes out
+                // exact. Truncating it is the integer division.
+                let pixel_count = (rows * (x_end - x_start + 1) as u32) as f64;
                 for c in 0..4 {
-                    pixel[c] = (total[c] / pixel_count) as u8;
+                    pixel[c] = (total[c] as f64 / pixel_count) as u8;
                 }
             }
         };
@@ -265,11 +282,14 @@ impl Photo {
             new_img_data
                 .par_chunks_mut(new_width * 4)
                 .enumerate()
-                .for_each(|(y, out)| fill_row(y, out));
+                .for_each_init(Vec::new, |sums, (y, out)| fill_row(y, out, sums));
         }
         #[cfg(not(feature = "parallel"))]
-        for (y, out) in new_img_data.chunks_mut(new_width * 4).enumerate() {
-            fill_row(y, out);
+        {
+            let mut sums = Vec::new();
+            for (y, out) in new_img_data.chunks_mut(new_width * 4).enumerate() {
+                fill_row(y, out, &mut sums);
+            }
         }
 
         // Return the scaled image as a new Photo structure
@@ -299,5 +319,89 @@ impl From<image::RgbaImage> for Photo {
 impl From<image::DynamicImage> for Photo {
     fn from(source: image::DynamicImage) -> Photo {
         Photo::from(source.to_rgba8())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `scaled_to_width` as it was written before its two-pass sum: every output pixel
+    /// sums its source block directly.
+    fn reference_scaled(photo: &Photo, new_width: usize) -> Photo {
+        let scale_factor = new_width as f32 / photo.width as f32;
+        let new_height = (photo.height as f32 * scale_factor).round() as usize;
+        let span = |i: usize, len: usize| -> (usize, usize) {
+            let start = ((i as f32) / scale_factor).round() as usize;
+            let end = (((i + 1) as f32) / scale_factor).round() as usize;
+            let start = start.min(len - 1);
+            (start, end.min(len - 1).max(start))
+        };
+        let mut img_data = vec![0u8; new_width * new_height * 4];
+        for (new_y, out) in img_data.chunks_mut(new_width * 4).enumerate() {
+            let (y_start, y_end) = span(new_y, photo.height);
+            for (new_x, pixel) in out.chunks_exact_mut(4).enumerate() {
+                let (x_start, x_end) = span(new_x, photo.width);
+                let mut total = [0u32; 4];
+                for y in y_start..=y_end {
+                    for x in x_start..=x_end {
+                        for c in 0..4 {
+                            total[c] += photo.img_data[(y * photo.width + x) * 4 + c] as u32;
+                        }
+                    }
+                }
+                let count = ((y_end - y_start + 1) * (x_end - x_start + 1)) as u32;
+                for c in 0..4 {
+                    pixel[c] = (total[c] / count) as u8;
+                }
+            }
+        }
+        Photo {
+            img_data,
+            width: new_width,
+            height: new_height,
+        }
+    }
+
+    fn noise(width: usize, height: usize, seed: u64) -> Photo {
+        let mut state = seed;
+        let img_data = (0..width * height * 4)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 56) as u8
+            })
+            .collect();
+        Photo {
+            img_data,
+            width,
+            height,
+        }
+    }
+
+    /// The two-pass sum gives every pixel the average the direct sum gives, to the byte:
+    /// downscaling by odd and extreme factors, keeping the size, upscaling, and photos one
+    /// pixel wide or high.
+    #[test]
+    fn scaling_averages_each_block_exactly() {
+        for (w, h, widths) in [
+            (413usize, 310usize, vec![160, 80, 40, 1, 7, 413, 826, 1000]),
+            (97, 61, vec![33, 50, 96, 97, 98, 300]),
+            (1, 1, vec![1, 3]),
+            (1, 9, vec![1, 2]),
+            (9, 1, vec![1, 4, 20]),
+        ] {
+            let photo = noise(w, h, (w * h) as u64);
+            for new_width in widths {
+                let fast = photo.scaled_to_width(new_width);
+                let slow = reference_scaled(&photo, new_width);
+                assert_eq!((fast.width, fast.height), (slow.width, slow.height));
+                assert!(
+                    fast.img_data == slow.img_data,
+                    "{w}x{h} to width {new_width}"
+                );
+            }
+        }
     }
 }

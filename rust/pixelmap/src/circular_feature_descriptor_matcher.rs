@@ -264,6 +264,14 @@ impl CircularFeatureDescriptorMatcher {
 }
 
 impl CircularFeatureDescriptorMatcher {
+    /// The stride [`Self::match_photos`] queries photo 2 at when asked for `stride`: at
+    /// least 1, and `PIXELMAP_MATCH_STRIDE` under the `bench` feature.
+    pub(crate) fn effective_stride(stride: usize) -> usize {
+        #[cfg(feature = "bench")]
+        let stride = Self::stride_override().unwrap_or(stride);
+        stride.max(1)
+    }
+
     /// What the pipeline runs: [`Self::match_areas_with_stride`] over two photos'
     /// descriptors at `circle_radius`, without ever holding either descriptor grid.
     ///
@@ -285,9 +293,7 @@ impl CircularFeatureDescriptorMatcher {
         circle_radius: usize,
         stride: usize,
     ) -> Vec<FeatureMatch> {
-        #[cfg(feature = "bench")]
-        let stride = Self::stride_override().unwrap_or(stride);
-        let stride = stride.max(1);
+        let stride = Self::effective_stride(stride);
 
         let rows1 = DescriptorRows::new(photo1, circle_radius);
         let w1 = rows1.width();

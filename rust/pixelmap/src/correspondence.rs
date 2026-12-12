@@ -145,6 +145,9 @@ pub struct Builder {
     fill_mode: Option<FillMode>,
     neighborhood_radius: Option<usize>,
     init_neighborhood_radius: Option<usize>,
+    #[cfg(feature = "cuda")]
+    gpu: Option<crate::Gpu>,
+    photo_cache: Option<crate::PhotoCache>,
 }
 
 impl Default for Builder {
@@ -164,6 +167,9 @@ impl Builder {
             fill_mode: None,
             neighborhood_radius: None,
             init_neighborhood_radius: None,
+            #[cfg(feature = "cuda")]
+            gpu: None,
+            photo_cache: None,
         }
     }
 
@@ -237,6 +243,27 @@ impl Builder {
     /// Two runs that agree on inputs, schedule and seed produce the same mapping.
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
+        self
+    }
+
+    /// Runs the feature matching and the solver on `gpu` instead of the CPU.
+    ///
+    /// The GPU solver is deterministic for a given seed, like the CPU's, but it settles
+    /// ties between equally scoring candidates differently, so the two engines give
+    /// different (equally good) mappings of the same input.
+    ///
+    /// Available with the `cuda` feature.
+    #[cfg(feature = "cuda")]
+    pub fn gpu(mut self, gpu: crate::Gpu) -> Self {
+        self.gpu = Some(gpu);
+        self
+    }
+
+    /// Takes the working-resolution copies of the photos from `cache`, and leaves the ones
+    /// it makes there, so that runs sharing photos scale each only once. The mapping is
+    /// the same with or without it. See [`PhotoCache`](crate::PhotoCache).
+    pub fn photo_cache(mut self, cache: &crate::PhotoCache) -> Self {
+        self.photo_cache = Some(cache.clone());
         self
     }
 
@@ -351,14 +378,29 @@ impl Builder {
         if let Some(radius) = this.init_neighborhood_radius.or(this.neighborhood_radius) {
             processor.set_init_neighborhood_radius(radius);
         }
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = &this.gpu {
+            processor.set_gpu(gpu.clone());
+        }
+        if let Some(cache) = &this.photo_cache {
+            processor.set_photo_cache(cache.clone());
+        }
         processor.prepare(&steps);
         processor.init();
+        #[cfg(feature = "cuda")]
+        if let Some(e) = processor.take_gpu_error() {
+            return Err(e);
+        }
         if on_progress(Progress { step: 1, total }).is_break() {
             return Ok(None);
         }
 
         for (index, params) in steps.iter().enumerate() {
             params.apply(&mut processor);
+            #[cfg(feature = "cuda")]
+            if let Some(e) = processor.take_gpu_error() {
+                return Err(e);
+            }
             if on_progress(Progress {
                 step: index + 2,
                 total,
@@ -391,6 +433,8 @@ impl Builder {
     ///   `PIXELMAP_SCHEDULE` it only fills in the steps that name no radius.
     /// - `PIXELMAP_INIT_RADIUS`: [`Self::init_neighborhood_radius`].
     /// - `PIXELMAP_FILL`: `off`, `plain` or `checked`.
+    /// - `PIXELMAP_GPU`: `1` runs on the first CUDA device, opened once per process, `0`
+    ///   on the CPU. With the `cuda` feature only.
     fn with_env_overrides(&self) -> Builder {
         let mut b = self.clone();
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
@@ -439,8 +483,25 @@ impl Builder {
                 other => panic!("PIXELMAP_FILL must be off, plain or checked, not {other}"),
             });
         }
+        #[cfg(feature = "cuda")]
+        if let Some(v) = var("PIXELMAP_GPU") {
+            b.gpu = match v.trim() {
+                "0" => None,
+                "1" => Some(env_gpu()),
+                other => panic!("PIXELMAP_GPU must be 0 or 1, not {other}"),
+            };
+        }
         b
     }
+}
+
+/// The device `PIXELMAP_GPU=1` runs on, opened by the first run that asks for it: a
+/// context costs most of a second, far more than a small run.
+#[cfg(all(feature = "bench", feature = "cuda"))]
+fn env_gpu() -> crate::Gpu {
+    static GPU: std::sync::OnceLock<crate::Gpu> = std::sync::OnceLock::new();
+    GPU.get_or_init(|| crate::Gpu::new().unwrap_or_else(|e| panic!("PIXELMAP_GPU=1, but {e}")))
+        .clone()
 }
 
 /// `radius`, if it is a usable disc radius.

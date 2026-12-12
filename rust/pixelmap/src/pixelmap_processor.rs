@@ -1,12 +1,14 @@
 //! The pipeline driver behind [`crate::Correspondence`].
 
+use crate::affine_transform::AffineTransform;
 use crate::circular_feature_descriptor_matcher::{
-    CircularFeatureDescriptorMatcher, DEFAULT_MATCH_STRIDE,
+    CircularFeatureDescriptorMatcher, FeatureMatch, DEFAULT_MATCH_STRIDE,
 };
 use crate::correspondence_mapping_algorithm::CorrespondenceMappingAlgorithm;
 use crate::dense_photo_map::DensePhotoMap;
 use crate::photo::Photo;
 use crate::processing_mode::{IterationParams, MAX_NEIGHBORHOOD_RADIUS};
+use crate::seeds;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -83,6 +85,138 @@ pub struct PixelMapProcessor {
     /// Whether [`Self::iterate`] has run, so that the init solve's map, which is far
     /// rougher than anything after it, is not kept in `history`.
     iterated: bool,
+
+    /// Where the scaled copies of the sources come from and go, if they are shared with
+    /// other runs; see [`crate::PhotoCache`].
+    photo_cache: Option<crate::PhotoCache>,
+
+    /// The device the solves run on, if not the CPU.
+    #[cfg(feature = "cuda")]
+    gpu: Option<crate::Gpu>,
+
+    /// The first error the device reported. The step it happened in ends with empty maps,
+    /// and [`crate::Builder`] stops the run with it.
+    #[cfg(feature = "cuda")]
+    gpu_error: Option<crate::Error>,
+
+    /// The device's copies of `maps`, when the last solve ran there: the next step makes
+    /// its seeds from them without the maps leaving the device.
+    #[cfg(feature = "cuda")]
+    device_maps: Option<(crate::cuda::DeviceMap, crate::cuda::DeviceMap)>,
+
+    /// The working widths after the init solve's, being scaled on a thread of their own
+    /// while the device runs the solves; see [`Self::prepare`]. [`Self::scaled`] takes
+    /// them as it needs them.
+    #[cfg(feature = "cuda")]
+    scaling: Option<Scaling>,
+}
+
+/// The scaled copies of the sources a thread of their own is making, in the order the
+/// steps ask for them; see [`PixelMapProcessor::prepare`].
+#[cfg(feature = "cuda")]
+struct Scaling {
+    photos: std::sync::mpsc::Receiver<ScaledPhoto>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// A scaled copy of a source, keyed as in [`PixelMapProcessor`]'s `scaled`.
+#[cfg(feature = "cuda")]
+type ScaledPhoto = ((usize, usize), Arc<Photo>);
+
+/// `sources` scaled to each `(index into sources, width)` of `keys`, in order, each
+/// handed to `take` as soon as it is made, and each source let go as soon as its last
+/// width is made. Stops early if `take` returns false.
+#[cfg(feature = "cuda")]
+fn scale_widths(
+    keys: &[(usize, usize)],
+    sources: [Arc<Photo>; 2],
+    cache: Option<&crate::PhotoCache>,
+    mut take: impl FnMut(ScaledPhoto) -> bool,
+) {
+    let mut sources = sources.map(Some);
+    for (i, &(which, width)) in keys.iter().enumerate() {
+        let source = sources[which]
+            .as_ref()
+            .expect("let go only after its last width");
+        if !take(((which, width), scale_with(cache, source, width))) {
+            return;
+        }
+        if keys[i + 1..].iter().all(|&(w, _)| w != which) {
+            sources[which] = None;
+        }
+    }
+}
+
+/// `source` scaled to `width`, from `cache` if there is one, and kept there.
+fn scale_with(cache: Option<&crate::PhotoCache>, source: &Arc<Photo>, width: usize) -> Arc<Photo> {
+    match cache {
+        Some(cache) => cache.scaled(source, width),
+        None => Arc::new(source.scaled_to_width(width)),
+    }
+}
+
+/// What one solve starts from: the arguments of
+/// [`CorrespondenceMappingAlgorithm::with_scaled`] and the seeds it is given. Both engines
+/// start from the same job.
+pub(crate) struct SolveJob {
+    pub(crate) photo1: Arc<Photo>,
+    pub(crate) photo2: Arc<Photo>,
+    pub(crate) cell_size: usize,
+    pub(crate) radius: usize,
+    pub(crate) seed: u64,
+    pub(crate) seeds: Seeds,
+}
+
+/// The seeds a solve starts from: in host memory, or, between two solves on a device,
+/// in device memory, where the last solve's maps made them.
+pub(crate) enum Seeds {
+    Host(Vec<AffineTransform>),
+    #[cfg(feature = "cuda")]
+    Device(crate::cuda::DeviceSeeds),
+}
+
+impl From<Vec<AffineTransform>> for Seeds {
+    fn from(seeds: Vec<AffineTransform>) -> Self {
+        Seeds::Host(seeds)
+    }
+}
+
+impl Seeds {
+    /// The seeds in host memory, brought over from the device if they are there.
+    pub(crate) fn into_host(self) -> Vec<AffineTransform> {
+        match self {
+            Seeds::Host(seeds) => seeds,
+            #[cfg(feature = "cuda")]
+            Seeds::Device(seeds) => seeds.download().unwrap_or_default(),
+        }
+    }
+}
+
+impl SolveJob {
+    /// The CPU solver for this job, seeded.
+    pub(crate) fn into_cpu(self) -> CorrespondenceMappingAlgorithm {
+        let mut solver = CorrespondenceMappingAlgorithm::with_scaled(
+            self.photo1,
+            self.photo2,
+            self.cell_size,
+            self.radius,
+            self.seed,
+        );
+        solver.push_seeds(self.seeds.into_host());
+        solver
+    }
+
+    /// The map of this job's grid with no cell mapped.
+    #[cfg(feature = "cuda")]
+    fn empty_map(&self) -> DensePhotoMap {
+        DensePhotoMap::with_cell_size(
+            self.photo1.clone(),
+            self.photo2.clone(),
+            self.photo1.width.saturating_sub(1) / self.cell_size + 1,
+            self.photo1.height.saturating_sub(1) / self.cell_size + 1,
+            self.cell_size,
+        )
+    }
 }
 
 /// How [`PixelMapProcessor::finish`] treats the cells the final map left empty.
@@ -154,7 +288,39 @@ impl PixelMapProcessor {
             fill_mode: FillMode::Off,
             history: Vec::new(),
             iterated: false,
+            photo_cache: None,
+            #[cfg(feature = "cuda")]
+            gpu: None,
+            #[cfg(feature = "cuda")]
+            gpu_error: None,
+            #[cfg(feature = "cuda")]
+            device_maps: None,
+            #[cfg(feature = "cuda")]
+            scaling: None,
         }
+    }
+
+    /// Runs the feature matching and the solves on `gpu` from now on.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn set_gpu(&mut self, gpu: crate::Gpu) {
+        self.gpu = Some(gpu);
+    }
+
+    /// Takes the scaled copies of the sources from `cache`, making the missing ones
+    /// there. Call it before [`Self::prepare`].
+    pub(crate) fn set_photo_cache(&mut self, cache: crate::PhotoCache) {
+        self.photo_cache = Some(cache);
+    }
+
+    /// `source` scaled to `width`, from the photo cache if there is one.
+    fn scale(&self, source: &Arc<Photo>, width: usize) -> Arc<Photo> {
+        scale_with(self.photo_cache.as_ref(), source, width)
+    }
+
+    /// The error the device failed with, if it did; see [`Self::gpu_error`].
+    #[cfg(feature = "cuda")]
+    pub(crate) fn take_gpu_error(&mut self) -> Option<crate::Error> {
+        self.gpu_error.take()
     }
 
     /// Sets how [`Self::finish`] fills empty cells. Defaults to [`FillMode::Off`]; the
@@ -209,12 +375,28 @@ impl PixelMapProcessor {
         if let Some(p) = self.scaled.get(&(which, width)) {
             return p.clone();
         }
+        #[cfg(feature = "cuda")]
+        if let Some(scaling) = &self.scaling {
+            // Wait for this copy, keeping the ones made before it.
+            while let Ok((key, photo)) = scaling.photos.recv() {
+                self.scaled.insert(key, photo.clone());
+                if key == (which, width) {
+                    return photo;
+                }
+            }
+            // The thread has made all it was asked for, or panicked.
+            let scaling = self.scaling.take().expect("checked above");
+            if let Err(panic) = scaling.thread.join() {
+                std::panic::resume_unwind(panic);
+            }
+            return self.scaled(which, width);
+        }
         let (photo1, photo2) = self
             .sources
             .as_ref()
             .expect("every working width is scaled before the sources are released");
         let src = if which == 0 { photo1 } else { photo2 };
-        let p = Arc::new(src.scaled_to_width(width));
+        let p = self.scale(src, width);
         self.scaled.insert((which, width), p.clone());
         p
     }
@@ -231,22 +413,85 @@ impl PixelMapProcessor {
     /// nothing reads them once each working width has been made, so holding them for the
     /// whole run only raised the peak. They are freed only if this processor held the
     /// last reference to them.
+    ///
+    /// On a device, only photo 1's copy at the init solve's width is made here. The rest
+    /// are made on a thread of their own, photo 2's init copy first, while the device
+    /// works through the feature matching and the init solve and the host would only wait
+    /// for it; the sources live until that thread is done.
     pub(crate) fn prepare(&mut self, steps: &[IterationParams]) {
         let widths: VecDeque<usize> = std::iter::once(self.init_width())
             .chain(steps.iter().map(|s| s.photo_width))
             .collect();
+        #[cfg(feature = "cuda")]
+        if self.gpu.is_some() {
+            if let Some(sources) = self.sources.take() {
+                self.prepare_beside_the_device(sources, &widths);
+            }
+            self.widths_ahead = Some(widths);
+            return;
+        }
         // One photo at a time, each let go as soon as its own widths are made, so the
         // second source is the only one alive while the second photo's widths are scaled.
         if let Some((photo1, photo2)) = self.sources.take() {
             for (which, source) in [(0, photo1), (1, photo2)] {
                 for &width in &widths {
-                    self.scaled
-                        .entry((which, width))
-                        .or_insert_with(|| Arc::new(source.scaled_to_width(width)));
+                    if !self.scaled.contains_key(&(which, width)) {
+                        let scaled = self.scale(&source, width);
+                        self.scaled.insert((which, width), scaled);
+                    }
                 }
             }
         }
         self.widths_ahead = Some(widths);
+    }
+
+    /// [`Self::prepare`] on a device: photo 1 at the init width now, the rest on a thread
+    /// of their own, or here if no thread can be had.
+    #[cfg(feature = "cuda")]
+    fn prepare_beside_the_device(
+        &mut self,
+        (photo1, photo2): (Arc<Photo>, Arc<Photo>),
+        widths: &VecDeque<usize>,
+    ) {
+        let init = self.init_width();
+        if !self.scaled.contains_key(&(0, init)) {
+            let scaled = self.scale(&photo1, init);
+            self.scaled.insert((0, init), scaled);
+        }
+        // In the order they are asked for, both photos of a width at once: photo 2 at
+        // the init width first, which the matcher asks for once photo 1's tree is
+        // building.
+        let mut later: Vec<(usize, usize)> = Vec::new();
+        for &width in widths {
+            for which in [0, 1] {
+                let key = (which, width);
+                if !self.scaled.contains_key(&key) && !later.contains(&key) {
+                    later.push(key);
+                }
+            }
+        }
+        if later.is_empty() {
+            return;
+        }
+        let (sender, photos) = std::sync::mpsc::channel();
+        let (sources, keys) = ([photo1.clone(), photo2.clone()], later.clone());
+        let cache = self.photo_cache.clone();
+        let thread = std::thread::Builder::new().name("pixelmap-scale".into());
+        // A send fails only once the processor is gone, and then nothing needs the rest.
+        let scale = move || {
+            scale_widths(&keys, sources, cache.as_ref(), |p| sender.send(p).is_ok());
+        };
+        match thread.spawn(scale) {
+            Ok(thread) => self.scaling = Some(Scaling { photos, thread }),
+            Err(_) => {
+                let scaled = &mut self.scaled;
+                let cache = self.photo_cache.as_ref();
+                scale_widths(&later, [photo1, photo2], cache, |(key, photo)| {
+                    scaled.insert(key, photo);
+                    true
+                });
+            }
+        }
     }
 
     /// Called once a step's solvers hold their photos: forgets the scaled photos that no
@@ -268,42 +513,86 @@ impl PixelMapProcessor {
     ///
     /// Upon completion, `total_comparisons` is updated with the sum of both managers' comparisons.
     pub fn init(&mut self) {
-        // Scale down images if needed.
+        // Extract circular feature descriptors from the photos scaled down if needed,
+        // match them across the two images, and seed both directions from the matches:
+        // photo1 → photo2, and the reverse.
         let width = self.init_width();
-        let photo1scaled = self.scaled(0, width);
-        let photo2scaled = self.scaled(1, width);
+        const INIT_CELL_SIZE: usize = 5;
+        let (forward, backward) = self.init_seeds(width, INIT_CELL_SIZE);
 
-        // Extract circular feature descriptors and match them across the two images.
-        let pairs = CircularFeatureDescriptorMatcher::match_photos(
-            &photo1scaled,
-            &photo2scaled,
-            10,
-            DEFAULT_MATCH_STRIDE,
-        );
-
-        // Create new managers for the scaled images.
-        let w = photo1scaled.width;
+        // The solves work on the photos the matches were found in.
+        let w = self.scaled(0, width).width;
         let (s1, s2) = (self.scaled(0, w), self.scaled(1, w));
         let (seed1, seed2) = (self.next_seed(), self.next_seed());
         let r = self.init_radius;
-        let mut ocm_manager1 =
-            CorrespondenceMappingAlgorithm::with_scaled(s1.clone(), s2.clone(), 5, r, seed1);
-        let mut ocm_manager2 = CorrespondenceMappingAlgorithm::with_scaled(s2, s1, 5, r, seed2);
-
-        // Add the initial matched points.
-        for m in pairs {
-            let vv = -m.angle_delta;
-
-            // Add forward mapping: (photo1 → photo2)
-            ocm_manager1.add_init_point(m.x1 as f32, m.y1 as f32, m.x2 as f32, m.y2 as f32, vv);
-
-            // Add reverse mapping: (photo2 → photo1)
-            ocm_manager2.add_init_point(m.x2 as f32, m.y2 as f32, m.x1 as f32, m.y1 as f32, -vv);
-        }
+        let forward = SolveJob {
+            photo1: s1.clone(),
+            photo2: s2.clone(),
+            cell_size: INIT_CELL_SIZE,
+            radius: r,
+            seed: seed1,
+            seeds: forward,
+        };
+        let backward = SolveJob {
+            photo1: s2,
+            photo2: s1,
+            cell_size: INIT_CELL_SIZE,
+            radius: r,
+            seed: seed2,
+            seeds: backward,
+        };
 
         self.step_started();
         self.total_comparisons = 0;
-        self.solve(ocm_manager1, ocm_manager2);
+        self.solve(forward, backward);
+    }
+
+    /// The seeds of the init solves, forward from photo 1 to photo 2 at `width` and
+    /// backward, on grids of `cell_size`: one per feature match, each match seeding both
+    /// directions. On the device if there is one, where the matches are found and the
+    /// seeds made without either coming over; there a seed's rotation may differ from the
+    /// host's by an ulp, and photo 2 may still be being scaled while the device starts on
+    /// photo 1 (see [`Self::prepare`]). A device failure leaves no seeds, and is kept for
+    /// [`crate::Builder`].
+    fn init_seeds(&mut self, width: usize, cell_size: usize) -> (Seeds, Seeds) {
+        const CIRCLE_RADIUS: usize = 10;
+        let photo1 = self.scaled(0, width);
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = self.gpu.clone() {
+            let stride = DEFAULT_MATCH_STRIDE;
+            let photo2 = || self.scaled(1, width);
+            return match crate::cuda::match_seeds(
+                &gpu,
+                &photo1,
+                photo2,
+                CIRCLE_RADIUS,
+                stride,
+                cell_size,
+            ) {
+                Ok(Some((forward, backward))) => (Seeds::Device(forward), Seeds::Device(backward)),
+                Ok(None) => (Vec::new().into(), Vec::new().into()),
+                Err(e) => {
+                    self.gpu_error.get_or_insert(e);
+                    (Vec::new().into(), Vec::new().into())
+                }
+            };
+        }
+        let photo2 = self.scaled(1, width);
+        let pairs: Vec<FeatureMatch> = CircularFeatureDescriptorMatcher::match_photos(
+            &photo1,
+            &photo2,
+            CIRCLE_RADIUS,
+            DEFAULT_MATCH_STRIDE,
+        );
+        let (forward, backward) = crate::rows::map_unzip(&pairs, |m| {
+            let (x1, y1, x2, y2) = (m.x1 as f32, m.y1 as f32, m.x2 as f32, m.y2 as f32);
+            let vv = -m.angle_delta;
+            (
+                seeds::from_match(x1, y1, x2, y2, vv, cell_size),
+                seeds::from_match(x2, y2, x1, y1, -vv, cell_size),
+            )
+        });
+        (forward.into(), backward.into())
     }
 
     /// Returns the total number of comparisons made so far by the two correspondence managers.
@@ -334,7 +623,10 @@ impl PixelMapProcessor {
         smooth_iterations: usize,
         clean_max_dist: f32,
     ) {
-        let (mut pm1, mut pm2) = self.last_maps();
+        let (pm1, pm2) = self
+            .maps
+            .as_ref()
+            .expect("init() must run before iterate()");
 
         // Keep the last map of each earlier width for `finish` to fill holes from.
         if self.fill_mode != FillMode::Off && self.iterated && pm1.dimensions().0 != photo_width {
@@ -342,40 +634,74 @@ impl PixelMapProcessor {
         }
         self.iterated = true;
 
-        // Remove outliers by forward-backward consistency check.
+        let (s1, s2) = (self.scaled(0, photo_width), self.scaled(1, photo_width));
+        let (seed1, seed2) = (self.next_seed(), self.next_seed());
+        let (seeds1, seeds2) = self.next_seeds(
+            clean_max_dist,
+            smooth_iterations,
+            grid_cell_size,
+            [s1.width, s2.width],
+        );
+        let forward = SolveJob {
+            seeds: seeds1,
+            photo1: s1.clone(),
+            photo2: s2.clone(),
+            cell_size: grid_cell_size,
+            radius: neighborhood_radius,
+            seed: seed1,
+        };
+        let backward = SolveJob {
+            seeds: seeds2,
+            photo1: s2,
+            photo2: s1,
+            cell_size: grid_cell_size,
+            radius: neighborhood_radius,
+            seed: seed2,
+        };
 
+        self.step_started();
+        self.solve(forward, backward);
+    }
+
+    /// The seeds of the next step's forward and backward solves, at the working widths
+    /// `widths`, from the last step's maps: those with the outliers removed by the
+    /// forward-backward consistency check, smoothed, and rescaled. On the device when the
+    /// last solve ran there, with the same result.
+    fn next_seeds(
+        &mut self,
+        clean_max_dist: f32,
+        smooth_iterations: usize,
+        grid_cell_size: usize,
+        widths: [usize; 2],
+    ) -> (Seeds, Seeds) {
+        #[cfg(feature = "cuda")]
+        if let (Some(gpu), Some((forward, backward))) = (&self.gpu, self.device_maps.take()) {
+            let step = crate::cuda::NextStep {
+                clean_max_dist,
+                smooth_iterations,
+                cell_size: grid_cell_size,
+                widths,
+            };
+            match crate::cuda::next_seeds(gpu, &forward, &backward, &step) {
+                Ok((f, b)) => return (Seeds::Device(f), Seeds::Device(b)),
+                // The host has the maps too; the next solve will report the device's
+                // trouble if it persists.
+                Err(e) => {
+                    self.gpu_error.get_or_insert(e);
+                }
+            }
+        }
+        let (mut pm1, mut pm2) = self.last_maps();
         pm1.remove_outliers(&pm2, clean_max_dist);
         pm2.remove_outliers(&pm1, clean_max_dist);
-
-        // Smooth the remaining mapping.
         let (pm1_smooth, pm2_smooth) = join(
             || pm1.smooth_grid_points_n_times(smooth_iterations),
             || pm2.smooth_grid_points_n_times(smooth_iterations),
         );
-
-        // Re-initialize managers with the smoothed maps.
-        let (s1, s2) = (self.scaled(0, photo_width), self.scaled(1, photo_width));
-        let (seed1, seed2) = (self.next_seed(), self.next_seed());
-        let mut ocm_manager1 = CorrespondenceMappingAlgorithm::with_scaled(
-            s1.clone(),
-            s2.clone(),
-            grid_cell_size,
-            neighborhood_radius,
-            seed1,
-        );
-        let mut ocm_manager2 = CorrespondenceMappingAlgorithm::with_scaled(
-            s2,
-            s1,
-            grid_cell_size,
-            neighborhood_radius,
-            seed2,
-        );
-        ocm_manager1.init_from_photomapping(&pm1_smooth);
-        ocm_manager2.init_from_photomapping(&pm2_smooth);
-
-        drop((pm1, pm2, pm1_smooth, pm2_smooth));
-        self.step_started();
-        self.solve(ocm_manager1, ocm_manager2);
+        (
+            seeds::from_photomapping(&pm1_smooth, widths[0], grid_cell_size).into(),
+            seeds::from_photomapping(&pm2_smooth, widths[1], grid_cell_size).into(),
+        )
     }
 
     /// Copies of [`Self::maps`].
@@ -388,13 +714,31 @@ impl PixelMapProcessor {
             .expect("PixelMapProcessor::init must run before the maps are used")
     }
 
-    /// Runs both solvers to completion, counts their comparisons, and keeps their maps.
-    /// The solvers themselves are dropped here; see [`Self::maps`].
-    fn solve(
-        &mut self,
-        mut forward: CorrespondenceMappingAlgorithm,
-        mut backward: CorrespondenceMappingAlgorithm,
-    ) {
+    /// Runs both solves to completion, on the device if there is one, counts their
+    /// comparisons, and keeps their maps. The solvers themselves are dropped here; see
+    /// [`Self::maps`].
+    fn solve(&mut self, forward: SolveJob, backward: SolveJob) {
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = &self.gpu {
+            let empty = (forward.empty_map(), backward.empty_map());
+            match crate::cuda::solve_pair(gpu, forward, backward) {
+                Ok((f, b)) => {
+                    self.total_comparisons += f.comparisons + b.comparisons;
+                    self.device_maps = Some((
+                        crate::cuda::DeviceMap::of(&f.map, f.grid),
+                        crate::cuda::DeviceMap::of(&b.map, b.grid),
+                    ));
+                    self.maps = Some((f.map, b.map));
+                }
+                Err(e) => {
+                    self.gpu_error.get_or_insert(e);
+                    self.device_maps = None;
+                    self.maps = Some(empty);
+                }
+            }
+            return;
+        }
+        let (mut forward, mut backward) = (forward.into_cpu(), backward.into_cpu());
         run_both(&mut forward, &mut backward);
         self.total_comparisons += forward.total_comparisons() + backward.total_comparisons();
         self.maps = Some((forward.get_photo_mapping(), backward.get_photo_mapping()));
@@ -480,25 +824,37 @@ fn fill_from_history(
         .collect();
 
     // For each cell, the index into `earlier` its value was filled from.
+    //
+    // An empty cell's fill depends on its own position alone, never on another cell's
+    // fill, so the rows are worked out side by side from the unfilled map, and the fills
+    // written after.
     let fill = |map: &mut DensePhotoMap,
                 pick: fn(&(DensePhotoMap, DensePhotoMap, f32)) -> &DensePhotoMap| {
         let (gw, gh) = map.grid_dimensions();
         let cs = map.grid_cell_size() as f32;
-        let mut source = vec![None; gw * gh];
-        for y in 0..gh {
+        let unfilled = &*map;
+        let rows = crate::rows::map_rows(gh, |y| {
+            let mut row = Vec::new();
             for x in 0..gw {
-                if !map.grid_coordinates(x, y).0.is_nan() {
+                if !unfilled.grid_coordinates(x, y).0.is_nan() {
                     continue;
                 }
                 let (px, py) = (x as f32 * cs, y as f32 * cs);
                 for (i, entry) in earlier.iter().enumerate() {
                     let scale = entry.2;
                     if let Some((qx, qy)) = pick(entry).lookup(px * scale, py * scale) {
-                        map.set_grid_coordinates(x, y, qx / scale, qy / scale);
-                        source[x + y * gw] = Some(i);
+                        row.push((x, i, qx / scale, qy / scale));
                         break;
                     }
                 }
+            }
+            row
+        });
+        let mut source = vec![None; gw * gh];
+        for (y, row) in rows.into_iter().enumerate() {
+            for (x, i, qx, qy) in row {
+                map.set_grid_coordinates(x, y, qx, qy);
+                source[x + y * gw] = Some(i);
             }
         }
         source
@@ -638,5 +994,33 @@ mod tests {
             (45.0, 30.0),
             "unfilled cells stay"
         );
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod device_tests {
+    use super::*;
+    use crate::correspondence_scoring::tests::noise_photo;
+
+    /// On a device, each step makes its seeds from the maps the last solve left there,
+    /// and the solve leaves its own for the next: the maps never have to come over to
+    /// make seeds.
+    #[test]
+    fn steps_on_a_device_seed_from_the_device() {
+        let Ok(gpu) = crate::Gpu::new() else {
+            eprintln!("skipped: no CUDA device");
+            return;
+        };
+        let photo = noise_photo(240, 160, 5);
+        let mut processor = PixelMapProcessor::with_seed(photo.clone(), photo, 120, 1);
+        processor.set_gpu(gpu);
+        processor.init();
+        assert!(processor.device_maps.is_some());
+        processor.iterate(240, 5, 5, 2, 2.0);
+        assert!(processor.take_gpu_error().is_none());
+        // `iterate` used up the device maps the init solve left, and its own solve left
+        // new ones, of its width.
+        let (forward, _) = processor.device_maps.as_ref().unwrap();
+        assert_eq!(forward.grid_width, 240_usize.div_ceil(5));
     }
 }

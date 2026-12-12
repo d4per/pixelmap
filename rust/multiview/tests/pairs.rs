@@ -237,3 +237,58 @@ fn the_neighborhood_radius_reaches_pixelmap() {
         );
     }
 }
+
+/// `Options::gpu` reaches every pair: on a device, the pairs are mapped there, as well as
+/// the CPU maps them. The GPU settles ties differently, so its lookups differ from the
+/// CPU's in places, which tells the two apart. Skipped, with a message, on a machine
+/// without a device.
+#[cfg(feature = "cuda")]
+#[test]
+fn a_gpu_maps_the_pairs_as_well_as_the_cpu() {
+    let gpu = match pixelmap::Gpu::new() {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("skipped: no CUDA device ({e})");
+            return;
+        }
+    };
+    let set = SyntheticSet::orbit(Scene::sphere(), 3, 24.0, 400, 300);
+    let photos = rendered(&set);
+    // Per pair: how many lookups land within 3 px of the truth, and every lookup's bits.
+    let lookups = |options: &Options| {
+        let graph = pairs::compute_with_options(&photos, options, &mut |_| Flow::Continue(()))
+            .expect("rendered photos are valid input");
+        graph
+            .pairs()
+            .map(|(pair, mapping)| {
+                let truth = set.pair(pair);
+                let (mut close, mut bits) = (0, Vec::new());
+                for y in (10..290).step_by(20) {
+                    for x in (10..390).step_by(20) {
+                        let p = PhotoPx::new(x as f32, y as f32);
+                        let found = mapping.a_to_b(p);
+                        bits.push(found.map(|f| (f.0.x.to_bits(), f.0.y.to_bits())));
+                        if let (Some(found), Some(exact)) = (found, truth.a_to_b(p)) {
+                            close += usize::from((found.0 - exact.0).norm() < 3.0);
+                        }
+                    }
+                }
+                (pair, close, bits)
+            })
+            .collect::<Vec<_>>()
+    };
+    let options = Options::new().quality(Quality::Low);
+    let cpu = lookups(&options);
+    let on_gpu = lookups(&options.clone().gpu(gpu.clone()));
+    assert!(
+        on_gpu == lookups(&options.gpu(gpu)),
+        "the GPU is deterministic"
+    );
+    for ((pair, cpu, cpu_bits), (_, gpu, gpu_bits)) in cpu.iter().zip(&on_gpu) {
+        assert!(cpu_bits != gpu_bits, "{pair} was not mapped on the GPU");
+        assert!(
+            *gpu as f32 >= 0.9 * *cpu as f32,
+            "{pair}: {gpu} lookups within 3 px of the truth on the GPU, {cpu} on the CPU"
+        );
+    }
+}

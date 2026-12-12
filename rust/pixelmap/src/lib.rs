@@ -76,6 +76,13 @@
 //!   back to a serial search with the same result.
 //! - **`image`** — `From<image::RgbaImage>` and `From<image::DynamicImage>` for [`Photo`].
 //! - **`bench`** — compiles the matcher benchmark harness. Not part of the pipeline.
+//! - **`cuda`** — `Gpu`, a CUDA device, and `Builder::gpu` to run the feature
+//!   matching and the solver on it, about four times as fast as the CPU from `Medium` up.
+//!   The driver is loaded at run time, so the build needs no CUDA toolkit and a machine
+//!   without a GPU gets an error from `Gpu::new`, not a crash. Opening a device takes
+//!   most of a second, so open one and reuse it. The GPU is deterministic for a given
+//!   seed but breaks ties differently from the CPU, so the two give different, equally
+//!   good, mappings. Needs Rust 1.88.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
@@ -84,6 +91,7 @@ pub mod correspondence;
 pub mod dense_photo_map;
 pub mod error;
 pub mod photo;
+mod photo_cache;
 pub mod pixelmap_processor;
 pub mod processing_mode;
 
@@ -98,8 +106,12 @@ mod circular_feature_descriptor_matcher;
 mod circular_feature_grid;
 mod correspondence_mapping_algorithm;
 mod correspondence_scoring;
+#[cfg(feature = "cuda")]
+mod cuda;
 mod kdtree;
 mod rng;
+mod rows;
+mod seeds;
 
 /// Head-to-head benchmark of the matcher's nearest-neighbour backends.
 /// Enabled by the `bench` feature; not part of the pipeline, and not part of the crate's
@@ -109,9 +121,12 @@ mod rng;
 pub mod matcher_bench;
 
 pub use correspondence::{correspond, Builder, Correspondence, Progress};
+#[cfg(feature = "cuda")]
+pub use cuda::Gpu;
 pub use dense_photo_map::DensePhotoMap;
 pub use error::{DecodeError, Error};
 pub use photo::{Photo, MIN_DIMENSION};
+pub use photo_cache::PhotoCache;
 pub use pixelmap_processor::{FillMode, PixelMapProcessor, DEFAULT_SEED};
 pub use processing_mode::{
     IterationParams, ParseProcessingModeError, ProcessingMode, Quality, MAX_NEIGHBORHOOD_RADIUS,

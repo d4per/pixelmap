@@ -4,6 +4,34 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.0 - 2026-12-12
+
+### Added
+
+- The `cuda` feature: `Gpu`, a CUDA device, and `Builder::gpu`, which runs the feature
+  matching and the solver on it, and keeps everything between the solves of a run on
+  the device too, eight to ten times as fast as the CPU from `Medium` up (one 12 MP pair
+  at `High`: 2.0 s → 0.24 s on a GTX 1660 Ti). The kernels ship as PTX
+  and the driver is loaded at run time, so the build needs no CUDA toolkit; without a
+  device, `Gpu::new` returns the new `Error::Gpu`. GPU mappings are deterministic per
+  seed and as good as the CPU's, but not identical to them, since the GPU settles ties
+  between equally scoring candidates differently. The feature needs Rust 1.88; the
+  default build stays at 1.80. It needs a GPU of compute capability 7.5 (Turing) or
+  newer and a driver for CUDA 12.0 or newer; `Gpu::new` returns `Error::Gpu` on an
+  older one.
+- `PhotoCache` and `Builder::photo_cache`: runs sharing photos share the working-resolution
+  copies too, so each photo is scaled to each width once, and on a GPU uploaded once.
+  That takes about a fifth off each pair on a GPU, and a little on the CPU. Mappings are
+  the same with or without it.
+- With the `bench` feature, `PIXELMAP_GPU=1` runs on the first CUDA device.
+
+### Changed
+
+- Photo scaling, outlier removal, smoothing and seeding between steps, and filling the
+  empty cells at the end, are faster: the scaling sums rows before columns, and the rest
+  runs row by row in parallel with the `parallel` feature. Mappings are unchanged, bit for
+  bit.
+
 ## 0.4.2 - 2026-11-22
 
 ### Fixed
