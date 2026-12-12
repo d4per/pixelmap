@@ -113,7 +113,7 @@ fn describe(
 }
 
 /// A grid striding over `n` items, a thread each.
-fn flat_config(gpu: &Gpu, n: usize) -> LaunchConfig {
+pub(super) fn flat_config(gpu: &Gpu, n: usize) -> LaunchConfig {
     let blocks = (n as u32)
         .div_ceil(256)
         .clamp(1, 16 * gpu.multiprocessors());
@@ -128,7 +128,7 @@ fn flat_config(gpu: &Gpu, n: usize) -> LaunchConfig {
 const SCAN_BLOCK: usize = 1024;
 
 /// The exclusive prefix sum of `values`.
-fn exclusive_scan(
+pub(super) fn exclusive_scan(
     gpu: &Gpu,
     stream: &Arc<CudaStream>,
     values: &CudaSlice<u32>,

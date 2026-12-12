@@ -471,6 +471,36 @@ fn concurrent_runs_do_not_influence_each_other() {
     }
 }
 
+/// Runs `builder` on `a`→`b`, `b`→`a` and `a`→`b` again, the photos shared, once without
+/// a photo cache and once with one cache for all three, so that the later runs take every
+/// working copy from it; returns both sets of forward maps.
+fn with_and_without_a_photo_cache(
+    builder: pixelmap::Builder,
+    a: Photo,
+    b: Photo,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let (a, b) = (Arc::new(a), Arc::new(b));
+    let cache = pixelmap::PhotoCache::new(usize::MAX);
+    let runs = |builder: &pixelmap::Builder| {
+        [(&a, &b), (&b, &a), (&a, &b)]
+            .map(|(p, q)| {
+                let mapping = builder.clone().run(p.clone(), q.clone()).unwrap();
+                mapping.forward().serialize()
+            })
+            .to_vec()
+    };
+    (runs(&builder), runs(&builder.clone().photo_cache(&cache)))
+}
+
+/// A shared photo cache saves work but changes nothing.
+#[test]
+fn a_photo_cache_does_not_change_the_mapping() {
+    let (a, b) = shifted_pair(200, 150, 5, 2);
+    let builder = Correspondence::builder().quality(Quality::Medium).seed(9);
+    let (without, with) = with_and_without_a_photo_cache(builder, a, b);
+    assert_eq!(without, with);
+}
+
 /// A round trip through the serialization format must preserve every mapped coordinate.
 #[test]
 fn serialization_round_trips() {
@@ -1066,6 +1096,20 @@ mod gpu {
             .gpu(gpu.clone())
             .run(photo1, photo2)
             .expect("synthetic photos are valid input")
+    }
+
+    /// A shared photo cache changes nothing on the device either, where it also keeps
+    /// the copies uploaded.
+    #[test]
+    fn a_photo_cache_does_not_change_the_gpus_mapping() {
+        let Some(gpu) = device() else { return };
+        let (a, b) = shifted_pair(200, 150, 5, 2);
+        let builder = Correspondence::builder()
+            .quality(Quality::Medium)
+            .seed(9)
+            .gpu(gpu);
+        let (without, with) = with_and_without_a_photo_cache(builder, a, b);
+        assert_eq!(without, with);
     }
 
     /// The headline claim holds on the device: a known translation comes back.

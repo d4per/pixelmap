@@ -22,9 +22,11 @@ use std::sync::{Arc, Mutex, Weak};
 mod matcher;
 mod scoring;
 mod solver;
+mod steps;
 
 pub(crate) use matcher::match_photos;
 pub(crate) use solver::solve_pair;
+pub(crate) use steps::{next_seeds, DeviceMap, DeviceSeeds, NextStep};
 
 /// The kernels, built from `kernels/*.cu` by `tools/build-ptx.sh`. The driver compiles
 /// them for the device when [`Gpu::new`] loads them.
@@ -46,14 +48,10 @@ struct Inner {
     multiprocessors: u32,
     /// Lanes no solver is using; see [`Gpu::lane`].
     lanes: Mutex<Vec<Lane>>,
-    /// Photos already on the device, least recently used first; see
+    /// Photos already on the device, each kept while its host copy lives; see
     /// [`Gpu::device_photo`].
     photos: Mutex<Vec<(Weak<Photo>, Arc<DevicePhoto>)>>,
 }
-
-/// How many photos [`Gpu::device_photo`] keeps on the device. A pair's steps use two at
-/// a time, and the next step's two are usually the same.
-const CACHED_PHOTOS: usize = 8;
 
 /// What a solver needs from the host side to run: a stream of its own, and two slots of
 /// page-locked memory to read its queue length into. Creating them costs far more than a
@@ -77,6 +75,10 @@ pub(crate) struct Kernels {
     pub(crate) sort_scan: CudaFunction,
     pub(crate) sort_scatter: CudaFunction,
     pub(crate) solve_export: CudaFunction,
+    pub(crate) steps_outliers: CudaFunction,
+    pub(crate) steps_smooth: CudaFunction,
+    pub(crate) steps_seed_flags: CudaFunction,
+    pub(crate) steps_seeds: CudaFunction,
     /// The feature matcher's kernels; see `kernels/matcher.cuh`.
     pub(crate) describe: CudaFunction,
     pub(crate) match_queries: CudaFunction,
@@ -115,6 +117,10 @@ impl Kernels {
             sort_scan: module.load_function("sort_scan")?,
             sort_scatter: module.load_function("sort_scatter")?,
             solve_export: module.load_function("solve_export")?,
+            steps_outliers: module.load_function("steps_outliers")?,
+            steps_smooth: module.load_function("steps_smooth")?,
+            steps_seed_flags: module.load_function("steps_seed_flags")?,
+            steps_seeds: module.load_function("steps_seeds")?,
             describe: module.load_function("describe")?,
             match_queries,
             dedup_insert: module.load_function("dedup_insert")?,
@@ -225,10 +231,13 @@ impl Gpu {
     }
 
     /// `photo` on the device, uploaded on `stream` unless it is there already: the steps
-    /// of a run solve on the same scaled photos again and again, and the matcher and the
-    /// first solve share theirs. A photo is known by its allocation, which stays unique
-    /// while the cache holds a `Weak` to it; one nothing else holds any more is let go.
-    /// The upload is waited for, so any stream can read the photo it returns.
+    /// of a run solve on the same scaled photos again and again, the matcher and the
+    /// first solve share theirs, and runs sharing a [`crate::PhotoCache`] share them all.
+    /// A photo is known by its allocation, which stays unique while the cache holds a
+    /// `Weak` to it. The device copy is kept as long as the host copy lives, and let go
+    /// by the first call after that, so the device holds what the host does: the scaled
+    /// photos of the runs in progress, and those a `PhotoCache` keeps. The upload is
+    /// waited for, so any stream can read the photo it returns.
     pub(crate) fn device_photo(
         &self,
         stream: &Arc<CudaStream>,
@@ -240,16 +249,10 @@ impl Gpu {
             .iter()
             .position(|(held, _)| std::ptr::eq(held.as_ptr(), Arc::as_ptr(photo)))
         {
-            let entry = photos.remove(at);
-            let device = entry.1.clone();
-            photos.push(entry);
-            return Ok(device);
+            return Ok(photos[at].1.clone());
         }
         let device = Arc::new(DevicePhoto::upload(stream, photo)?);
         stream.synchronize()?;
-        if photos.len() == CACHED_PHOTOS {
-            photos.remove(0);
-        }
         photos.push((Arc::downgrade(photo), device.clone()));
         Ok(device)
     }

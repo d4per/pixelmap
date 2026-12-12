@@ -185,8 +185,14 @@ let mapping = Correspondence::builder()
 The kernels ship with the crate as PTX and the CUDA driver is loaded at run time, so
 building needs no CUDA toolkit, and on a machine without a driver or a device `Gpu::new`
 returns `Error::Gpu` rather than failing to start. Opening a device takes most of a
-second; a `Gpu` is cheap to clone and keeps its context and the photos it has uploaded,
-so open one and pass it to every run.
+second; a `Gpu` is cheap to clone and keeps its context, so open one and pass it to every
+run. Everything between the solves of a run stays on the device too: the maps one step
+ends with become the next step's seeds there.
+
+Runs that share photos, such as every pair of a set of photos, can also share a
+`PhotoCache` through `Builder::photo_cache`. Each photo is then scaled to each working
+width once rather than once per run, and on a GPU uploaded once as well, which takes about
+a fifth off each pair there. The cache does not change the mapping, on either engine.
 
 One pair of 12 MP photos, with the device already open, on a GTX 1660 Ti against a
 6-core i7-9750H:
@@ -194,9 +200,9 @@ One pair of 12 MP photos, with the device already open, on a GTX 1660 Ti against
 | Quality | CPU | GPU |
 |---------|-----|-----|
 | low     | 0.11 s | 0.03 s |
-| medium  | 0.5–0.7 s | 0.15 s |
-| high    | 1.9 s | 0.47 s |
-| ultra   | 3.5 s | 0.85 s |
+| medium  | 0.5–0.7 s | 0.13 s |
+| high    | 1.9 s | 0.42 s |
+| ultra   | 3.5 s | 0.78 s |
 
 The GPU is deterministic like the CPU, the same photos and seed giving the same mapping
 on a given device, but it settles ties between equally scoring candidates differently,

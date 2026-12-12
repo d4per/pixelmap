@@ -188,7 +188,9 @@ impl Options {
 
     /// Runs pixelmap's feature matching and solver for every pair on `gpu`; `None` goes
     /// back to the CPU. One device serves the whole run, so its context and the kernels
-    /// are set up once rather than once per pair.
+    /// are set up once rather than once per pair. Two pairs are mapped at a time, which
+    /// keeps the device busier, and they share the scaled photos, which the device then
+    /// holds too: up to 1 GiB of them, on the host and on the device each.
     ///
     /// The GPU's mappings are as good as the CPU's but not identical to them, since the
     /// two settle ties between equally scoring candidates differently; the model differs

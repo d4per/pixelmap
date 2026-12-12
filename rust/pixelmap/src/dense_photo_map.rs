@@ -143,6 +143,13 @@ impl DensePhotoMap {
         }
     }
 
+    /// The cells as they are stored, `(x, y)` per cell row by row: the layout the device
+    /// keeps its copy in.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn map_data(&self) -> &[f32] {
+        &self.map_data
+    }
+
     /// Returns the pixel size each grid cell covers horizontally in `photo1`.
     pub fn grid_cell_size(&self) -> usize {
         self.grid_cell_size

@@ -277,7 +277,12 @@ pub fn compute(
 }
 
 /// [`compute`], with the pixelmap settings of `options`: its quality, seed,
-/// neighborhood radii and, with the `cuda` feature, device. The rest of `options` is for the later stages and is ignored here.
+/// neighborhood radii and, with the `cuda` feature, device. The rest of `options` is for
+/// the later stages and is ignored here.
+///
+/// On a device, several pairs are mapped at a time (`PAIRS_AT_ONCE`), sharing the scaled
+/// copies of the photos through a [`PhotoCache`](pixelmap::PhotoCache). The events are
+/// the same, in the same order, and so is the graph.
 ///
 /// # Errors
 /// [`Error::Correspondence`] if pixelmap rejects a pair; [`Error::Cancelled`].
@@ -286,67 +291,202 @@ pub fn compute_with_options(
     options: &Options,
     on_event: &mut dyn FnMut(Event) -> Flow,
 ) -> Result<PairGraph<Mapping>, Error> {
+    #[cfg(feature = "cuda")]
+    if options.gpu.is_some() {
+        return compute_on_device(photos, options, PAIRS_AT_ONCE, on_event);
+    }
+    let builder = pair_builder(options);
     let views = photos.len();
-    let total = PairId::count(views);
-    let mut maps = Vec::with_capacity(total);
+    let pairs: Vec<PairId> = PairId::all(views as u32).collect();
+    let mut maps = Vec::with_capacity(pairs.len());
+    for (index, &pair) in pairs.iter().enumerate() {
+        let mapping = map_pair(&builder, photos, pair, |p| {
+            on_event(progress_event(pair, index, pairs.len(), p))
+        });
+        finish_pair(pair, index, pairs.len(), mapping, on_event, &mut maps)?;
+    }
+    Ok(PairGraph { views, maps })
+}
 
-    for (index, pair) in PairId::all(views as u32).enumerate() {
-        // Every mapped cell becomes a 3D point, so only the ones that passed the final
-        // round-trip check: cells filled from coarser steps raise coverage at the cost of
-        // precision, which suits flow but not triangulation.
-        let mut builder = Correspondence::builder()
-            .quality(options.quality)
-            .seed(options.resolved_seed())
-            .fill_mode(FillMode::Off);
-        if let Some(radius) = options.neighborhood_radius {
-            builder = builder.neighborhood_radius(radius);
-        }
-        if let Some(radius) = options.init_neighborhood_radius {
-            builder = builder.init_neighborhood_radius(radius);
-        }
-        #[cfg(feature = "cuda")]
-        if let Some(gpu) = &options.gpu {
-            builder = builder.gpu(gpu.clone());
-        }
-        let mapping = builder
-            .run_with_control(
-                photos[pair.a().index()].clone(),
-                photos[pair.b().index()].clone(),
-                |p| {
-                    on_event(Event::PairProgress {
-                        pair,
-                        index,
-                        of: total,
-                        step: p.step as u32,
-                        steps: p.total as u32,
-                    })
-                },
-            )
-            .map_err(|source| Error::Correspondence { pair, source })?;
+/// How many pairs [`compute_with_options`] maps at a time on a device. One pair leaves
+/// the device idle about half the time, while the host removes outliers, smooths and
+/// seeds between steps; a second pair fills much of that. A third gained nothing more
+/// on a GTX 1660 Ti.
+#[cfg(feature = "cuda")]
+pub const PAIRS_AT_ONCE: usize = 2;
 
-        // pixelmap gives nothing back when the callback asked it to stop.
-        let Some(mapping) = mapping else {
-            return Err(Error::Cancelled {
-                stage: Stage::Pairs,
-            });
-        };
+/// The most memory the [`PhotoCache`](pixelmap::PhotoCache) of a run on a device holds. One photo's copies take
+/// about 18 MB at `High` and 75 MB at `Ultra` for 12 MP, so a set of 13 photos fits at
+/// `Ultra`; past that the least recently used copies are made again when needed. The
+/// device holds the same copies.
+#[cfg(feature = "cuda")]
+const PHOTO_CACHE_BYTES: usize = 1 << 30;
 
-        // Reduced at once, so the working photos the solver scaled are freed with it.
-        let mapping = Mapping::from(mapping);
-        let map = pair_map(pair, &mapping);
-        maps.push(mapping);
-        emit(
-            on_event,
-            Event::PairMapped {
-                pair,
-                index,
-                of: total,
-                map: Box::new(map),
-            },
-        )?;
+/// The pixelmap run every pair gets.
+fn pair_builder(options: &Options) -> pixelmap::Builder {
+    // Every mapped cell becomes a 3D point, so only the ones that passed the final
+    // round-trip check: cells filled from coarser steps raise coverage at the cost of
+    // precision, which suits flow but not triangulation.
+    let mut builder = Correspondence::builder()
+        .quality(options.quality)
+        .seed(options.resolved_seed())
+        .fill_mode(FillMode::Off);
+    if let Some(radius) = options.neighborhood_radius {
+        builder = builder.neighborhood_radius(radius);
+    }
+    if let Some(radius) = options.init_neighborhood_radius {
+        builder = builder.init_neighborhood_radius(radius);
+    }
+    #[cfg(feature = "cuda")]
+    if let Some(gpu) = &options.gpu {
+        builder = builder.gpu(gpu.clone());
+    }
+    builder
+}
+
+/// What mapping one pair came to: its mapping, `None` if `on_progress` stopped it, or
+/// pixelmap's error.
+type PairOutcome = Result<Option<Mapping>, pixelmap::Error>;
+
+/// Maps `pair`, reduced at once, so that the working photos the solver scaled are freed
+/// with it.
+fn map_pair(
+    builder: &pixelmap::Builder,
+    photos: &[Arc<Photo>],
+    pair: PairId,
+    on_progress: impl FnMut(pixelmap::Progress) -> Flow,
+) -> PairOutcome {
+    builder
+        .run_with_control(
+            photos[pair.a().index()].clone(),
+            photos[pair.b().index()].clone(),
+            on_progress,
+        )
+        .map(|mapping| mapping.map(Mapping::from))
+}
+
+fn progress_event(pair: PairId, index: usize, of: usize, p: pixelmap::Progress) -> Event {
+    Event::PairProgress {
+        pair,
+        index,
+        of,
+        step: p.step as u32,
+        steps: p.total as u32,
+    }
+}
+
+/// Adds the mapping of `pair` to `maps` and reports it, or turns its failure into the
+/// run's error.
+fn finish_pair(
+    pair: PairId,
+    index: usize,
+    of: usize,
+    outcome: PairOutcome,
+    on_event: &mut dyn FnMut(Event) -> Flow,
+    maps: &mut Vec<Mapping>,
+) -> Result<(), Error> {
+    let outcome = outcome.map_err(|source| Error::Correspondence { pair, source })?;
+    // pixelmap gives nothing back when the callback asked it to stop.
+    let Some(mapping) = outcome else {
+        return Err(Error::Cancelled {
+            stage: Stage::Pairs,
+        });
+    };
+    let map = pair_map(pair, &mapping);
+    maps.push(mapping);
+    emit(
+        on_event,
+        Event::PairMapped {
+            pair,
+            index,
+            of,
+            map: Box::new(map),
+        },
+    )
+}
+
+/// [`compute_with_options`] on a device, `workers` pairs at a time, each on a thread of
+/// its own. The events go through this thread, in the order a serial run gives them:
+/// those of a pair wait until every earlier pair is done.
+#[cfg(feature = "cuda")]
+fn compute_on_device(
+    photos: &[Arc<Photo>],
+    options: &Options,
+    workers: usize,
+    on_event: &mut dyn FnMut(Event) -> Flow,
+) -> Result<PairGraph<Mapping>, Error> {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    enum Message {
+        Progress(pixelmap::Progress),
+        Done(PairOutcome),
     }
 
-    Ok(PairGraph { views, maps })
+    let cache = pixelmap::PhotoCache::new(PHOTO_CACHE_BYTES);
+    let builder = pair_builder(options).photo_cache(&cache);
+    let views = photos.len();
+    let pairs: Vec<PairId> = PairId::all(views as u32).collect();
+    let total = pairs.len();
+    let mut maps = Vec::with_capacity(total);
+    // The next pair a worker takes, and whether the run is over early.
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let mut outcome = Ok(());
+
+    std::thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel::<(usize, Message)>();
+        for _ in 0..workers.clamp(1, total.max(1)) {
+            let sender = sender.clone();
+            let (builder, pairs, next, stop) = (&builder, &pairs, &next, &stop);
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= total || stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mapping = map_pair(builder, photos, pairs[index], |p| {
+                    // The receiver outlives every worker, so a send cannot fail.
+                    let _ = sender.send((index, Message::Progress(p)));
+                    if stop.load(Ordering::Relaxed) {
+                        Flow::Break(())
+                    } else {
+                        Flow::Continue(())
+                    }
+                });
+                let _ = sender.send((index, Message::Done(mapping)));
+            });
+        }
+        drop(sender);
+
+        let mut waiting: Vec<VecDeque<Message>> = (0..total).map(|_| VecDeque::new()).collect();
+        let mut current = 0;
+        // Runs until every worker has finished, draining what they send after a failure.
+        for (index, message) in receiver {
+            if outcome.is_err() {
+                continue;
+            }
+            waiting[index].push_back(message);
+            while current < total && outcome.is_ok() {
+                let Some(message) = waiting[current].pop_front() else {
+                    break;
+                };
+                let pair = pairs[current];
+                outcome = match message {
+                    Message::Progress(p) => emit(on_event, progress_event(pair, current, total, p)),
+                    Message::Done(mapping) => {
+                        let done = finish_pair(pair, current, total, mapping, on_event, &mut maps);
+                        current += 1;
+                        done
+                    }
+                };
+            }
+            if outcome.is_err() {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    outcome.map(|()| PairGraph { views, maps })
 }
 
 /// The largest set of views linked to each other through pairs with at least
@@ -477,5 +617,78 @@ mod tests {
             require_connected(&g, 0.7),
             Err(Error::DisconnectedViews { .. })
         ));
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod device_tests {
+    use super::*;
+    use crate::synthetic::{Scene, SyntheticSet};
+
+    fn photos(views: usize) -> Vec<Arc<Photo>> {
+        let set = SyntheticSet::orbit(Scene::sphere(), views, 24.0, 320, 240);
+        (0..views)
+            .map(|v| Arc::new(set.render(ViewId(v as u32))))
+            .collect()
+    }
+
+    fn device() -> Option<pixelmap::Gpu> {
+        pixelmap::Gpu::new()
+            .inspect_err(|e| eprintln!("skipped: no CUDA device ({e})"))
+            .ok()
+    }
+
+    /// Every event, as text, and the outcome.
+    fn events(
+        photos: &[Arc<Photo>],
+        options: &Options,
+        workers: usize,
+        stop_after: usize,
+    ) -> (Vec<String>, Result<usize, String>) {
+        let mut seen = Vec::new();
+        let result = compute_on_device(photos, options, workers, &mut |event| {
+            seen.push(format!("{event:?}"));
+            if seen.len() == stop_after {
+                Flow::Break(())
+            } else {
+                Flow::Continue(())
+            }
+        });
+        (seen, result.map(|g| g.views()).map_err(|e| e.to_string()))
+    }
+
+    /// However many pairs run at once, the caller sees what a serial run shows: the same
+    /// events, maps included, in the same order.
+    #[test]
+    fn pairs_at_once_change_nothing_a_caller_sees() {
+        let Some(gpu) = device() else { return };
+        let photos = photos(4);
+        let options = Options::new().quality(Quality::Low).gpu(gpu);
+        let serial = events(&photos, &options, 1, usize::MAX);
+        assert_eq!(serial.1, Ok(4));
+        assert!(serial.0.len() > 6 * 2, "{} events", serial.0.len());
+        for workers in [2, 3] {
+            assert!(
+                events(&photos, &options, workers, usize::MAX) == serial,
+                "{workers} pairs at once changed the events"
+            );
+        }
+    }
+
+    /// A caller stopping the run stops it there, with nothing reported after.
+    #[test]
+    fn stopping_ends_the_run_where_the_caller_asked() {
+        let Some(gpu) = device() else { return };
+        let photos = photos(4);
+        let options = Options::new().quality(Quality::Low).gpu(gpu);
+        let full = events(&photos, &options, 1, usize::MAX).0;
+        for stop_after in [1, 5, full.len() / 2] {
+            let (seen, result) = events(&photos, &options, 2, stop_after);
+            assert_eq!(seen[..], full[..stop_after]);
+            assert!(
+                result.is_err_and(|e| e.contains("cancel")),
+                "stopped at {stop_after}"
+            );
+        }
     }
 }

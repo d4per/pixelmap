@@ -14,7 +14,7 @@ use crate::affine_transform::AffineTransform;
 use crate::correspondence_scoring::CorrespondenceScoring;
 use crate::dense_photo_map::DensePhotoMap;
 use crate::photo::Photo;
-use crate::pixelmap_processor::SolveJob;
+use crate::pixelmap_processor::{Seeds, SolveJob};
 use crate::Error;
 use cudarc::driver::{
     CudaSlice, CudaStream, DevicePtr, DeviceRepr, DriverError, LaunchConfig, PushKernelArg,
@@ -32,6 +32,8 @@ const TF_WORDS: usize = 8;
 pub(crate) struct Solved {
     pub(crate) map: DensePhotoMap,
     pub(crate) comparisons: usize,
+    /// `map`'s cells, as the device holds them.
+    pub(crate) grid: CudaSlice<f32>,
 }
 
 /// Runs the forward and the backward solve of a step, which map `forward.photo1` to
@@ -252,8 +254,12 @@ impl GpuSolver {
         let n = grid_width * grid_height;
         let tiles_w = grid_width.div_ceil(TILE_CELLS);
         let tiles = tiles_w * grid_height.div_ceil(TILE_CELLS);
+        let seed_count = match &seeds {
+            Seeds::Host(seeds) => seeds.len(),
+            Seeds::Device(seeds) => seeds.len,
+        };
         // A pass queues at most four children per cell; the first queues the seeds.
-        let entries = (4 * n).max(seeds.len());
+        let entries = (4 * n).max(seed_count);
 
         let disc = DeviceDisc::upload(
             &stream,
@@ -269,10 +275,11 @@ impl GpuSolver {
             seen_acc: uninit(s, TF_WORDS * n)?,
             seen_rej: uninit(s, TF_WORDS * n)?,
             parents: uninit(s, TF_WORDS * n)?,
-            seeds: if seeds.is_empty() {
-                uninit(s, 1)?
-            } else {
-                s.clone_htod(&seeds)?
+            seeds: match seeds {
+                Seeds::Host(seeds) if seeds.is_empty() => uninit(s, 1)?,
+                Seeds::Host(seeds) => s.clone_htod(&seeds)?,
+                // Made on another stream, which has finished.
+                Seeds::Device(seeds) => seeds.seeds,
             },
             entry_key: uninit(s, entries)?,
             entry_cell: uninit(s, entries)?,
@@ -320,7 +327,7 @@ impl GpuSolver {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let seed_count = seeds.len() as u32;
+        let seed_count = seed_count as u32;
         let mut init = s.launch_builder(&gpu.kernels().solve_init);
         init.arg(&state).arg(&seed_count);
         // SAFETY: the arguments match `solve_init` one for one; it writes the per-cell
@@ -438,7 +445,6 @@ impl GpuSolver {
         // SAFETY: matches `solve_export`, which writes two values for each of the grid's
         // `n` cells into `grid`.
         unsafe { export.launch(self.cell_cfg) }?;
-        let grid = self.stream.clone_dtoh(&grid)?;
         let comparisons = self.stream.clone_dtoh(&self.bufs.comparisons)?[0] as usize;
         let map = DensePhotoMap::from_grid_data(
             self.photo1.clone(),
@@ -446,9 +452,13 @@ impl GpuSolver {
             self.grid_width,
             self.grid_height,
             self.cell_size,
-            grid,
+            self.stream.clone_dtoh(&grid)?,
         );
-        Ok(Solved { map, comparisons })
+        Ok(Solved {
+            map,
+            comparisons,
+            grid,
+        })
     }
 }
 
@@ -572,7 +582,7 @@ mod tests {
             cell_size: CELL,
             radius: RADIUS,
             seed,
-            seeds,
+            seeds: seeds.into(),
         }
     }
 
@@ -625,7 +635,10 @@ mod tests {
             CorrespondenceScoring::new(job.photo1.clone(), job.photo2.clone(), RADIUS as isize);
         let mut samples = Samples::new(RADIUS);
         let mut offers: Vec<Vec<(f32, AffineTransform)>> = vec![Vec::new(); gw * gh];
-        for cm in &job.seeds {
+        let Seeds::Host(seeds) = &job.seeds else {
+            unreachable!("test jobs are seeded from the host")
+        };
+        for cm in seeds {
             let (w, h) = (job.photo1.width as f32, job.photo1.height as f32);
             let inside = cm.translate_x >= 0.0
                 && cm.translate_y >= 0.0
@@ -820,7 +833,7 @@ mod tests {
             ..cm
         };
         let forward = SolveJob {
-            seeds: lattice_seeds(),
+            seeds: lattice_seeds().into(),
             ..job(3, Vec::new())
         };
         let forward = SolveJob {
@@ -834,7 +847,11 @@ mod tests {
             cell_size: CELL,
             radius: RADIUS,
             seed: 4,
-            seeds: lattice_seeds().into_iter().map(mirror).collect(),
+            seeds: lattice_seeds()
+                .into_iter()
+                .map(mirror)
+                .collect::<Vec<_>>()
+                .into(),
         };
         let (f, b) = solve_pair(&gpu, forward, backward).unwrap();
         for (name, solved) in [("forward", f), ("backward", b)] {

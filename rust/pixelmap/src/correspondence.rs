@@ -147,6 +147,7 @@ pub struct Builder {
     init_neighborhood_radius: Option<usize>,
     #[cfg(feature = "cuda")]
     gpu: Option<crate::Gpu>,
+    photo_cache: Option<crate::PhotoCache>,
 }
 
 impl Default for Builder {
@@ -168,6 +169,7 @@ impl Builder {
             init_neighborhood_radius: None,
             #[cfg(feature = "cuda")]
             gpu: None,
+            photo_cache: None,
         }
     }
 
@@ -254,6 +256,14 @@ impl Builder {
     #[cfg(feature = "cuda")]
     pub fn gpu(mut self, gpu: crate::Gpu) -> Self {
         self.gpu = Some(gpu);
+        self
+    }
+
+    /// Takes the working-resolution copies of the photos from `cache`, and leaves the ones
+    /// it makes there, so that runs sharing photos scale each only once. The mapping is
+    /// the same with or without it. See [`PhotoCache`](crate::PhotoCache).
+    pub fn photo_cache(mut self, cache: &crate::PhotoCache) -> Self {
+        self.photo_cache = Some(cache.clone());
         self
     }
 
@@ -371,6 +381,9 @@ impl Builder {
         #[cfg(feature = "cuda")]
         if let Some(gpu) = &this.gpu {
             processor.set_gpu(gpu.clone());
+        }
+        if let Some(cache) = &this.photo_cache {
+            processor.set_photo_cache(cache.clone());
         }
         processor.prepare(&steps);
         processor.init();

@@ -205,7 +205,8 @@ overlap generously avoid it; so does anything seen by a third photo away from it
 With the `cuda` feature (`--features cuda` on the command-line tool, which then takes
 `--gpu`), pixelmap runs every pair on an NVIDIA GPU through `Options::gpu`, about four times
 as fast from `medium` up: five 12 MP photos at `high` took 78 s on a 6-core laptop CPU and
-19 s on its GTX 1660 Ti.
+18 s on its GTX 1660 Ti. On a device, two pairs are mapped at a time and share their scaled
+photos; the run reports and produces the same as one pair at a time would.
 
 The command-line tool is not published to crates.io; build it from the repository.
 

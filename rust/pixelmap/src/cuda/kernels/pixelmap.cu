@@ -4,6 +4,7 @@
 #include "scoring.cuh"
 #include "solver.cuh"
 #include "matcher.cuh"
+#include "steps.cuh"
 
 // Scores `count` transforms, one warp each: `optimize_translation` in bulk. The solver
 // scores inside its own pass kernel; this one is the scorer's test bench, and checks it

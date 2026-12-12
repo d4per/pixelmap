@@ -76,7 +76,7 @@
 //!   back to a serial search with the same result.
 //! - **`image`** — `From<image::RgbaImage>` and `From<image::DynamicImage>` for [`Photo`].
 //! - **`bench`** — compiles the matcher benchmark harness. Not part of the pipeline.
-//! - **`cuda`** — [`Gpu`], a CUDA device, and [`Builder::gpu`] to run the feature
+//! - **`cuda`** — `Gpu`, a CUDA device, and `Builder::gpu` to run the feature
 //!   matching and the solver on it, about four times as fast as the CPU from `Medium` up.
 //!   The driver is loaded at run time, so the build needs no CUDA toolkit and a machine
 //!   without a GPU gets an error from `Gpu::new`, not a crash. Opening a device takes
@@ -91,6 +91,7 @@ pub mod correspondence;
 pub mod dense_photo_map;
 pub mod error;
 pub mod photo;
+mod photo_cache;
 pub mod pixelmap_processor;
 pub mod processing_mode;
 
@@ -125,6 +126,7 @@ pub use cuda::Gpu;
 pub use dense_photo_map::DensePhotoMap;
 pub use error::{DecodeError, Error};
 pub use photo::{Photo, MIN_DIMENSION};
+pub use photo_cache::PhotoCache;
 pub use pixelmap_processor::{FillMode, PixelMapProcessor, DEFAULT_SEED};
 pub use processing_mode::{
     IterationParams, ParseProcessingModeError, ProcessingMode, Quality, MAX_NEIGHBORHOOD_RADIUS,

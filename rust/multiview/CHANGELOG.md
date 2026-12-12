@@ -9,8 +9,10 @@ All notable changes to this crate are documented here. The format follows
 ### Added
 
 - The `cuda` feature and `Options::gpu`, which runs pixelmap on a CUDA device for every
-  pair; see pixelmap's `Builder::gpu`. Five 12 MP photos at `High` took 78 s on the CPU
-  and 19 s on a GTX 1660 Ti. The model differs from the CPU's, as the pair mappings do,
+  pair; see pixelmap's `Builder::gpu`. On a device, two pairs are mapped at a time, and
+  the pairs share the scaled photos through a `pixelmap::PhotoCache`; the events and the
+  model are the same as mapping them one by one. Five 12 MP photos at `High` took 78 s
+  on the CPU and 18 s on a GTX 1660 Ti, the pairs 47 s and 6 s of that. The model differs from the CPU's, as the pair mappings do,
   but is as good: over five seeds the GPU placed every view each time on a set where the
   CPU's registration was borderline.
 
