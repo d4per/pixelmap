@@ -1,0 +1,11 @@
+[package]
+name = "spring_lab"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Experiments on refining pixelmap's map as a damped particle system: patch-score forces, robust springs, plastic rest offsets"
+
+[dependencies]
+pixelmap = { path = "../pixelmap", features = ["image"] }
+image = { version = ">=0.25, <0.25.10", default-features = false, features = ["png", "pnm"] }
+rayon = "1.10"

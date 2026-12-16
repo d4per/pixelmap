@@ -5,6 +5,8 @@ members = [
     "multiview",
     "multiview_cli",
     "pixelmap",
+    "spring_gui",
+    "spring_lab",
     "viewer",
 ]
 
