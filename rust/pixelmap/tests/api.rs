@@ -1155,3 +1155,75 @@ mod gpu {
         );
     }
 }
+
+/// Photo 2 is photo 1 moved and recoloured by a known offset per channel, so every patch
+/// should report that offset; and recording the colours changes nothing about the map.
+#[test]
+fn patch_colours_recover_a_known_colour_shift() {
+    let (w, h) = (420usize, 300usize);
+    let (photo1, photo2) = shifted_pair(w, h, 6, 3);
+    let offset = [12i32, -7, 3];
+    let mut data = photo2.as_rgba().to_vec();
+    for px in data.chunks_exact_mut(4) {
+        for c in 0..3 {
+            px[c] = (px[c] as i32 + offset[c]).clamp(0, 255) as u8;
+        }
+    }
+    let photo2 = Photo::from_rgba(w, h, data).unwrap();
+
+    let plain = run(photo1.clone(), photo2.clone(), DEFAULT_SEED);
+    assert!(
+        plain.patch_colours().is_none(),
+        "recorded without being asked to"
+    );
+    let recorded = Correspondence::builder()
+        .quality(Quality::Low)
+        .record_patch_colours(true)
+        .run(photo1, photo2)
+        .unwrap();
+    assert_eq!(
+        plain.forward().serialize(),
+        recorded.forward().serialize(),
+        "recording the colours changed the mapping"
+    );
+
+    let colours = recorded
+        .patch_colours()
+        .expect("asked for the patch colours");
+    assert_eq!(
+        colours.grid_dimensions(),
+        recorded.forward().grid_dimensions()
+    );
+    let (gw, gh) = colours.grid_dimensions();
+    let mut deltas: [Vec<f32>; 3] = Default::default();
+    for y in 0..gh {
+        for x in 0..gw {
+            let mapped = !recorded.forward().grid_coordinates(x, y).0.is_nan();
+            match colours.get(x, y) {
+                Some(p) => {
+                    assert!(mapped, "cell ({x}, {y}) has colours but no mapping");
+                    for c in 0..3 {
+                        deltas[c].push(p.delta[c]);
+                    }
+                }
+                None => assert!(!mapped, "mapped cell ({x}, {y}) has no colours"),
+            }
+        }
+    }
+    assert!(
+        deltas[0].len() > gw * gh / 2,
+        "only {} patches",
+        deltas[0].len()
+    );
+    for c in 0..3 {
+        let d = &mut deltas[c];
+        d.sort_by(|a, b| a.total_cmp(b));
+        let median = d[d.len() / 2];
+        // Clipping at 0 and 255 pulls a few patches short of the offset.
+        assert!(
+            (median - offset[c] as f32).abs() < 0.5,
+            "channel {c}: median delta {median:.2}, expected {}",
+            offset[c]
+        );
+    }
+}

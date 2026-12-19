@@ -6,6 +6,7 @@ use crate::circular_feature_descriptor_matcher::{
 };
 use crate::correspondence_mapping_algorithm::CorrespondenceMappingAlgorithm;
 use crate::dense_photo_map::DensePhotoMap;
+use crate::patch_colours::PatchColours;
 use crate::photo::Photo;
 use crate::processing_mode::{IterationParams, MAX_NEIGHBORHOOD_RADIUS};
 use crate::seeds;
@@ -89,6 +90,13 @@ pub struct PixelMapProcessor {
     /// Where the scaled copies of the sources come from and go, if they are shared with
     /// other runs; see [`crate::PhotoCache`].
     photo_cache: Option<crate::PhotoCache>,
+
+    /// Whether each solve keeps the colours of its patches; see
+    /// [`Self::set_record_patch_colours`].
+    record_patch_colours: bool,
+
+    /// The forward and backward patch colours of the last solve, when recorded.
+    patch_colours: Option<(PatchColours, PatchColours)>,
 
     /// The device the solves run on, if not the CPU.
     #[cfg(feature = "cuda")]
@@ -289,6 +297,8 @@ impl PixelMapProcessor {
             history: Vec::new(),
             iterated: false,
             photo_cache: None,
+            record_patch_colours: false,
+            patch_colours: None,
             #[cfg(feature = "cuda")]
             gpu: None,
             #[cfg(feature = "cuda")]
@@ -321,6 +331,24 @@ impl PixelMapProcessor {
     #[cfg(feature = "cuda")]
     pub(crate) fn take_gpu_error(&mut self) -> Option<crate::Error> {
         self.gpu_error.take()
+    }
+
+    /// Makes every solve keep the colours of its patches, for [`Self::patch_colours`].
+    /// Off by default. Costs one extra disc per cell after each solve. Only the CPU
+    /// solver records them; a solve on the GPU leaves none.
+    ///
+    /// **Experimental**; see [`crate::patch_colours`].
+    pub fn set_record_patch_colours(&mut self, on: bool) {
+        self.record_patch_colours = on;
+    }
+
+    /// The forward (`photo1` cells) and backward (`photo2` cells) patch colours of the
+    /// last solve, if [`Self::set_record_patch_colours`] asked for them. After
+    /// [`Self::finish`], only the cells that passed its round-trip check keep theirs.
+    ///
+    /// **Experimental**; see [`crate::patch_colours`].
+    pub fn patch_colours(&self) -> Option<&(PatchColours, PatchColours)> {
+        self.patch_colours.as_ref()
     }
 
     /// Sets how [`Self::finish`] fills empty cells. Defaults to [`FillMode::Off`]; the
@@ -720,6 +748,7 @@ impl PixelMapProcessor {
     fn solve(&mut self, forward: SolveJob, backward: SolveJob) {
         #[cfg(feature = "cuda")]
         if let Some(gpu) = &self.gpu {
+            self.patch_colours = None;
             let empty = (forward.empty_map(), backward.empty_map());
             match crate::cuda::solve_pair(gpu, forward, backward) {
                 Ok((f, b)) => {
@@ -741,6 +770,9 @@ impl PixelMapProcessor {
         let (mut forward, mut backward) = (forward.into_cpu(), backward.into_cpu());
         run_both(&mut forward, &mut backward);
         self.total_comparisons += forward.total_comparisons() + backward.total_comparisons();
+        self.patch_colours = self
+            .record_patch_colours
+            .then(|| (forward.patch_colours(), backward.patch_colours()));
         self.maps = Some((forward.get_photo_mapping(), backward.get_photo_mapping()));
     }
 
@@ -765,6 +797,13 @@ impl PixelMapProcessor {
         // Remove outliers in both directions.
         pm1.remove_outliers(&pm2, clean_max_dist);
         pm2.remove_outliers(&pm1, clean_max_dist);
+
+        // Before the fill, so that a filled cell, which the last solve did not map, has
+        // no colours; the round trip is the one the cells' maps took.
+        if let Some((c1, c2)) = &mut self.patch_colours {
+            c1.retain(|x, y| !pm1.grid_coordinates(x, y).0.is_nan());
+            c2.retain(|x, y| !pm2.grid_coordinates(x, y).0.is_nan());
+        }
 
         if self.fill_mode != FillMode::Off && !self.history.is_empty() {
             fill_from_history(

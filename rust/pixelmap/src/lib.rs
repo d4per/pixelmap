@@ -90,6 +90,7 @@
 pub mod correspondence;
 pub mod dense_photo_map;
 pub mod error;
+pub mod patch_colours;
 pub mod photo;
 mod photo_cache;
 pub mod pixelmap_processor;
@@ -125,6 +126,7 @@ pub use correspondence::{correspond, Builder, Correspondence, Progress};
 pub use cuda::Gpu;
 pub use dense_photo_map::DensePhotoMap;
 pub use error::{DecodeError, Error};
+pub use patch_colours::{PatchColour, PatchColours};
 pub use photo::{Photo, MIN_DIMENSION};
 pub use photo_cache::PhotoCache;
 pub use pixelmap_processor::{FillMode, PixelMapProcessor, DEFAULT_SEED};

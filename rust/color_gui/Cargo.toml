@@ -1,0 +1,17 @@
+[package]
+name = "color_gui"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Load two photos, run pixelmap, and look at how the colour of every matched patch differs between them"
+
+[dependencies]
+pixelmap = { path = "../pixelmap", features = ["image"] }
+image = { version = ">=0.25, <0.25.10", default-features = false, features = ["jpeg", "png"] }
+# 0.37+ needs image >= 0.25.10, which the workspace pins below.
+eframe = "0.36"
+rfd = "0.18"
+
+[[bin]]
+name = "color-gui"
+path = "src/main.rs"

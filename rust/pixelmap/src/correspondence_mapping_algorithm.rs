@@ -3,6 +3,7 @@ use crate::affine_transform::AffineTransform;
 use crate::affine_transform_cell::AffineTransformCell;
 use crate::correspondence_scoring::{CorrespondenceScoring, FixedTransform, Samples};
 use crate::dense_photo_map::DensePhotoMap;
+use crate::patch_colours::PatchColours;
 use crate::photo::Photo;
 use crate::rng::Rng;
 #[cfg(test)]
@@ -774,6 +775,47 @@ impl CorrespondenceMappingAlgorithm {
         }
         pm
     }
+
+    /// The colours of every mapped cell's patch, through the transform it holds now, on
+    /// the grid [`Self::get_photo_mapping`] lays out.
+    pub(crate) fn patch_colours(&self) -> PatchColours {
+        let (gw, gh) = (
+            self.ac_grid.get_grid_width(),
+            self.ac_grid.get_grid_height(),
+        );
+        // The cells are `Cell`s, which cannot be shared across threads; their transforms
+        // can.
+        let transforms: Vec<Option<AffineTransform>> = (0..gw * gh)
+            .map(|i| {
+                self.ac_grid
+                    .get_grid_square(i % gw, i / gw)
+                    .get_affine_transform()
+            })
+            .collect();
+        let (scorer, radius, cell) = (&self.scorer, self.neighborhood_radius, self.grid_cell_size);
+        let rows = crate::rows::map_rows(gh, |y| {
+            let mut s = Samples::new(radius);
+            transforms[y * gw..(y + 1) * gw]
+                .iter()
+                .enumerate()
+                .map(|(x, cm)| {
+                    let cm = cm.as_ref()?;
+                    debug_assert_eq!(
+                        (cm.origin_x as usize, cm.origin_y as usize),
+                        (x * cell, y * cell)
+                    );
+                    scorer.patch_colour(cm, &mut s)
+                })
+                .collect::<Vec<_>>()
+        });
+        PatchColours::new(
+            gw,
+            gh,
+            self.grid_cell_size,
+            self.neighborhood_radius,
+            rows.into_iter().flatten().collect(),
+        )
+    }
 }
 
 /// Views into the solver for the GPU solver's tests, which hold it to the CPU's passes.
@@ -893,6 +935,42 @@ pub(crate) mod tests {
                 (square.get_affine_transform(), square.get_score().to_bits())
             })
             .collect()
+    }
+
+    /// A patch's colours come from the same disc and the same arithmetic the solver
+    /// scored the cell with, so its score is the cell's, to the bit; and every mapped
+    /// cell of a solve inside the photos has one.
+    #[test]
+    fn patch_colours_score_as_the_solver_did() {
+        let mut solver = seeded_solver(5);
+        solver.run_until_done();
+        let colours = solver.patch_colours();
+        let grid = &solver.ac_grid;
+        assert_eq!(
+            colours.grid_dimensions(),
+            (grid.get_grid_width(), grid.get_grid_height())
+        );
+        let mut checked = 0;
+        for y in 0..grid.get_grid_height() {
+            for x in 0..grid.get_grid_width() {
+                let cell = grid.get_grid_square(x, y);
+                let Some(patch) = colours.get(x, y) else {
+                    assert!(
+                        cell.get_affine_transform().is_none(),
+                        "mapped cell ({x}, {y}) has no patch"
+                    );
+                    continue;
+                };
+                assert_eq!(
+                    patch.score.to_bits(),
+                    cell.get_score().to_bits(),
+                    "cell ({x}, {y})"
+                );
+                assert!(patch.samples > 0);
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "only {checked} patches");
     }
 
     /// Dropping a candidate a cell has already evaluated is justified by an argument, not

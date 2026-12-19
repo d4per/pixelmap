@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::dense_photo_map::DensePhotoMap;
 use crate::error::Error;
+use crate::patch_colours::PatchColours;
 use crate::photo::Photo;
 use crate::pixelmap_processor::{FillMode, PixelMapProcessor, DEFAULT_SEED};
 use crate::processing_mode::{IterationParams, Quality, MAX_NEIGHBORHOOD_RADIUS};
@@ -44,6 +45,7 @@ pub struct Correspondence {
     backward: DensePhotoMap,
     comparisons: usize,
     source_size: (usize, usize),
+    patch_colours: Option<(PatchColours, PatchColours)>,
 }
 
 impl Correspondence {
@@ -121,6 +123,25 @@ impl Correspondence {
     pub fn comparisons(&self) -> usize {
         self.comparisons
     }
+
+    /// The colours of every patch of the [`Self::forward`] grid: per cell, the mean
+    /// colour of its disc in photo 1 and how much that differs in photo 2 through the
+    /// cell's final affine transform. In working pixels, as [`Self::forward`] is. Only
+    /// cells the final step mapped and the round trip kept have one.
+    ///
+    /// `None` unless [`Builder::record_patch_colours`] asked for them, or when the last
+    /// step ran on the GPU.
+    ///
+    /// **Experimental**; see [`crate::patch_colours`].
+    pub fn patch_colours(&self) -> Option<&PatchColours> {
+        self.patch_colours.as_ref().map(|(f, _)| f)
+    }
+
+    /// As [`Self::patch_colours`], for the [`Self::backward`] grid: photo 2's patches,
+    /// with `delta` as photo 1 minus photo 2.
+    pub fn patch_colours_back(&self) -> Option<&PatchColours> {
+        self.patch_colours.as_ref().map(|(_, b)| b)
+    }
 }
 
 /// Configures a correspondence-mapping run.
@@ -148,6 +169,7 @@ pub struct Builder {
     #[cfg(feature = "cuda")]
     gpu: Option<crate::Gpu>,
     photo_cache: Option<crate::PhotoCache>,
+    record_patch_colours: bool,
 }
 
 impl Default for Builder {
@@ -170,7 +192,19 @@ impl Builder {
             #[cfg(feature = "cuda")]
             gpu: None,
             photo_cache: None,
+            record_patch_colours: false,
         }
+    }
+
+    /// Keeps the colour difference across every patch of the final grid, for
+    /// [`Correspondence::patch_colours`]. Off by default; it costs one extra disc per
+    /// cell of each step, nothing inside the solver, and changes nothing about the
+    /// mapping. The CPU solver only.
+    ///
+    /// **Experimental**; see [`crate::patch_colours`].
+    pub fn record_patch_colours(mut self, on: bool) -> Self {
+        self.record_patch_colours = on;
+        self
     }
 
     /// How the cells the final map left empty are treated. Defaults to the quality
@@ -385,6 +419,7 @@ impl Builder {
         if let Some(cache) = &this.photo_cache {
             processor.set_photo_cache(cache.clone());
         }
+        processor.set_record_patch_colours(this.record_patch_colours);
         processor.prepare(&steps);
         processor.init();
         #[cfg(feature = "cuda")]
@@ -418,6 +453,7 @@ impl Builder {
             backward,
             comparisons,
             source_size,
+            patch_colours: processor.patch_colours().cloned(),
         }))
     }
 }

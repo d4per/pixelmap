@@ -1,4 +1,5 @@
 use crate::affine_transform::AffineTransform;
+use crate::patch_colours::PatchColour;
 use crate::photo::Photo;
 use crate::processing_mode::MAX_NEIGHBORHOOD_RADIUS;
 use std::sync::Arc;
@@ -587,6 +588,48 @@ impl CorrespondenceScoring {
                 ..*cm
             },
         )
+    }
+
+    /// The colours of the patch `cm` maps, or `None` where too little of it lands in
+    /// `photo2` for it to be scored.
+    ///
+    /// Resolves the disc exactly as the solver does and sweeps it once at the transform's
+    /// own offset, so [`PatchColour::score`] is the score the solver gave `cm`. Not on the
+    /// solver's path: it runs once per cell after a solve, and it is plain safe indexing.
+    pub(crate) fn patch_colour(
+        &self,
+        cm: &AffineTransform,
+        s: &mut Samples,
+    ) -> Option<PatchColour> {
+        self.resolve_disc(&FixedTransform::new(cm), s, true);
+        if !s.is_comparable() {
+            return None;
+        }
+        let n = s.len;
+        let p2 = &self.photo2.img_data[..];
+        let mut acc = Acc::default();
+        let mut sum1 = [0u32; 3];
+        for (w1, &idx) in s.p1[..4 * n].chunks_exact(4).zip(&s.p2_idx[..n]) {
+            let at = 4 * idx as usize;
+            let w2 = u32::from_le_bytes(p2[at..at + 4].try_into().unwrap());
+            for c in 0..3 {
+                sum1[c] += w1[c] as u32;
+            }
+            acc.add(u32::from_le_bytes(w1.try_into().unwrap()), w2);
+        }
+        let inv_n = 1.0 / n as f64;
+        let mean = |sum: i64| (sum as f64 * inv_n) as f32;
+        Some(PatchColour {
+            mean1: sum1.map(|v| mean(v as i64)),
+            // `Acc` sums photo1 - photo2.
+            delta: [
+                mean(-acc.sr as i64),
+                mean(-acc.sg as i64),
+                mean(-acc.sb as i64),
+            ],
+            score: acc.finish(n, inv_n * inv_n),
+            samples: n as u32,
+        })
     }
 }
 
