@@ -18,6 +18,7 @@
 mod colour_eval;
 mod datasets;
 mod debug;
+mod diag;
 mod eval;
 
 use std::fs;
@@ -31,6 +32,7 @@ use pixelmap::{DensePhotoMap, Photo, Quality};
 use spring_lab::pipeline::{initial, solve, with_positions, Solved};
 use spring_lab::relax::{self, Params, SpringKind, System};
 use spring_lab::field;
+use spring_lab::suspect;
 
 struct Args {
     datasets: Vec<String>,
@@ -46,6 +48,13 @@ struct Args {
     p: Params,
     quiet: bool,
     colour: bool,
+    diagnose: bool,
+    fb: bool,
+    dump: Option<PathBuf>,
+    cut: Option<suspect::Rule>,
+    cut_outer: usize,
+    mask: bool,
+    stage2: Option<Params>,
 }
 
 fn parse_opt(v: &str) -> Res<Option<f32>> {
@@ -67,6 +76,13 @@ fn parse_args() -> Res<Args> {
         p: Params::default(),
         quiet: false,
         colour: false,
+        diagnose: false,
+        fb: false,
+        dump: None,
+        cut: None,
+        cut_outer: 8,
+        mask: false,
+        stage2: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -110,6 +126,21 @@ fn parse_args() -> Res<Args> {
             "--data-every" => a.p.data_every = val()?.parse()?,
             "--quiet" => a.quiet = true,
             "--colour" => a.colour = true,
+            "--diagnose" => a.diagnose = true,
+            "--fb" => a.fb = true,
+            "--dump" => a.dump = Some(val()?.into()),
+            "--cut" => a.cut = Some(val()?.parse()?),
+            "--cut-outer" => a.cut_outer = val()?.parse()?,
+            "--mask" => a.mask = true,
+            "--stage2" => {
+                // k,robust,outer: a second relaxation from the first one's result.
+                let v = val()?;
+                let f: Vec<&str> = v.split(',').collect();
+                if f.len() != 3 {
+                    return Err("--stage2 k,robust,outer".into());
+                }
+                a.stage2 = Some(Params { k: f[0].parse()?, robust: parse_opt(f[1])?, outer: f[2].parse()?, ..a.p.clone() });
+            }
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
@@ -158,7 +189,7 @@ fn refine(s: &Solved, args: &Args, images: Option<(&Path, &str)>) -> Res<Refined
     f2.exact = !args.central;
     let (gw, gh) = s.off.grid_dimensions();
     let (init, dw) = initial(&s.off, &s.plain, args.p.filled_data);
-    let mut sys = System::new(&f1, &f2, gw, gh, s.off.grid_cell_size(), init, dw, args.p.clone());
+    let mut sys = System::new(&f1, &f2, gw, gh, s.off.grid_cell_size(), init.clone(), dw.clone(), args.p.clone());
     if let Some((dir, name)) = images {
         fs::create_dir_all(dir)?;
         debug::mesh(&sys, s.off.photo2(), &dir.join(format!("{name}_mesh0.png")))?;
@@ -178,7 +209,6 @@ fn refine(s: &Solved, args: &Args, images: Option<(&Path, &str)>) -> Res<Refined
             );
         }
     });
-    let secs = t.elapsed().as_secs_f64();
     if std::env::var_os("SPRING_DIAG").is_some() {
         eprintln!("    moving > 0.1: {}, > 1: {} of {}", sys.count_faster(0.1), sys.count_faster(1.0), sys.pos.len());
         for (i, v, valid, lam, dw, m, p) in sys.fastest(8) {
@@ -188,7 +218,48 @@ fn refine(s: &Solved, args: &Args, images: Option<(&Path, &str)>) -> Res<Refined
             );
         }
     }
-    let map = with_positions(&s.off, &sys.pos);
+    let mut pos = sys.pos.clone();
+    let mut flag: Option<Vec<bool>> = None;
+    if let Some(rule) = &args.cut {
+        let answered: Vec<bool> = (0..gw * gh)
+            .map(|i| {
+                let (a, b) = s.off.grid_coordinates(i % gw, i / gw);
+                a.is_finite() && b.is_finite()
+            })
+            .collect();
+        let dist = suspect::distance(&answered, gw, gh);
+        let diags = sys.diagnostics(4);
+        let f = suspect::flags(rule, &suspect::Inputs { diags: &diags, pos: &sys.pos, init: &init, dist: &dist, gw, gh });
+        if !quiet {
+            eprintln!("    flagged {:.1}%", 100.0 * f.iter().filter(|v| **v).count() as f64 / f.len() as f64);
+        }
+        if args.cut_outer > 0 {
+            sys.cut(&f);
+            sys.p.outer = args.cut_outer;
+            sys.run(|_, _| {});
+            pos = sys.pos.clone();
+        }
+        flag = Some(f);
+    }
+    if let Some(p2) = &args.stage2 {
+        let mut s2 = System::new(&f1, &f2, gw, gh, s.off.grid_cell_size(), pos.clone(), dw.clone(), p2.clone());
+        if let Some(f) = &flag {
+            s2.cut(f);
+        }
+        s2.run(|_, _| {});
+        pos = s2.pos.clone();
+    }
+    if args.mask {
+        if let Some(f) = &flag {
+            for i in 0..pos.len() {
+                if f[i] {
+                    pos[i] = [f32::NAN; 2];
+                }
+            }
+        }
+    }
+    let secs = t.elapsed().as_secs_f64();
+    let map = with_positions(&s.off, &pos);
     if let Some((dir, name)) = images {
         debug::mesh(&sys, s.off.photo2(), &dir.join(format!("{name}_mesh.png")))?;
         debug::stiffness(&sys, &dir.join(format!("{name}_stiffness.png")))?;
@@ -203,18 +274,18 @@ const METHODS: [&str; 3] = ["off", "plain", "relaxed"];
 
 fn print_header() {
     println!(
-        "{:<13} {:<8} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>7}",
-        "dataset", "method", "EPE", "PCK1", "PCK3", "Fl", "EPE", "PCK1", "PCK3", "Fl", "cov", "PCK1", "PCK3", "PCK1", "PCK3", "secs"
+        "{:<13} {:<8} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>6} | {:>7}",
+        "dataset", "method", "EPE", "PCK1", "PCK3", "Fl", "EPE", "PCK1", "PCK3", "Fl", "cov", "PCK1", "PCK3", "Fl", "PCK1", "PCK3", "cov", "secs"
     );
     println!(
-        "{:<13} {:<8} | {:^27} | {:^27} | {:^20} | {:^13} |",
-        "", "", "pixelmap's answers", "plain fill's region", "all with gt", "flattest 20%"
+        "{:<13} {:<8} | {:^27} | {:^27} | {:^27} | {:^13} | {:^6} |",
+        "", "", "pixelmap's answers", "plain fill's region", "all with gt", "flattest 20%", "occl."
     );
 }
 
 fn print_row(ds: &str, m: &str, r: &eval::Report, secs: f64) {
     println!(
-        "{:<13} {:<8} | {:>6.3} {:>6.2} {:>6.2} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} | {:>6.2} {:>6.2} | {:>7.2}",
+        "{:<13} {:<8} | {:>6.3} {:>6.2} {:>6.2} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>6.2} {:>6.2} | {:>6.2} | {:>7.2}",
         ds,
         m,
         r.base.epe(),
@@ -228,8 +299,10 @@ fn print_row(ds: &str, m: &str, r: &eval::Report, secs: f64) {
         r.all.coverage(),
         r.all.pck1(),
         r.all.pck3(),
+        r.all.fl(),
         r.flat.pck1(),
         r.flat.pck3(),
+        r.occ.coverage(),
         secs
     );
 }
@@ -258,6 +331,12 @@ fn params_string(a: &Args) -> String {
         p.filled_data,
         p.mass_scale,
         p.data_every
+    ) + &format!(
+        " cut={:?} cut_outer={} mask={} stage2={:?}",
+        a.cut,
+        a.cut_outer,
+        a.mask,
+        a.stage2.as_ref().map(|q| (q.k, q.robust, q.outer))
     )
 }
 
@@ -313,6 +392,9 @@ fn read_photo(path: &Path) -> Res<Photo> {
 fn main() -> Res<()> {
     let a = parse_args()?;
     eprintln!("{}", params_string(&a));
+    if a.diagnose {
+        return diag::run(&a);
+    }
     if let Some((p1, p2)) = &a.pair {
         let (i1, i2) = (Arc::new(read_photo(p1)?), Arc::new(read_photo(p2)?));
         let s = solve(&i1, &i2, a.quality);

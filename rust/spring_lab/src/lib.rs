@@ -7,6 +7,7 @@ pub mod colour;
 pub mod field;
 pub mod pipeline;
 pub mod relax;
+pub mod suspect;
 
 #[cfg(test)]
 mod tests;

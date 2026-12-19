@@ -20,29 +20,32 @@ use pixelmap::{DensePhotoMap, Photo, ProcessingMode};
 use spring_lab::pipeline::{with_positions, Solved};
 use spring_lab::colour::{self, ColourFn, Fit, Model};
 use spring_lab::relax::{Params, Patch, SpringKind};
+use spring_lab::suspect::{self, Rule, Sig};
 
 use morph::Morph;
 use scores::{Norm, Stats};
-use worker::{Job, MapKind, Msg, Settings, SolveKey};
+use worker::{Job, MapKind, Msg, Settings, SignalData, SolveKey};
 
 fn main() -> eframe::Result {
     let mut args: Vec<String> = Vec::new();
     let mut auto_run = false;
     let mut snapshot = None;
+    let mut preset = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--run" => auto_run = true,
             "--snapshot" => snapshot = it.next(),
+            "--preset" => preset = true,
             "-h" | "--help" => {
-                println!("spring-gui [photo1 photo2] [--run] [--snapshot out.png]\n  --run        start as soon as the photos are loaded\n  --snapshot   no window: run with the default parameters and save the frames at\n               t = 0, 0.5 and 1 as out_t0.png, out_t05.png and out_t1.png, and the\n               relaxed particles' scores as out_scores_linear.png / out_scores_rank.png,\n               the colour function's misses as out_colour.png (per particle) and\n               out_colour_pixels.png (per pixel), and the colour-corrected\n               t = 1 frame as out_t1_corrected.png");
+                println!("spring-gui [photo1 photo2] [--run] [--preset] [--snapshot out.png]\n  --run        start as soon as the photos are loaded\n  --preset     start from the stiff → cut → soft preset (with --snapshot also: save\n               out_signals.png, e_norm by rank with the flagged particles red, and\n               leave the flagged particles out of the frames)\n  --snapshot   no window: run with the default parameters and save the frames at\n               t = 0, 0.5 and 1 as out_t0.png, out_t05.png and out_t1.png, and the\n               relaxed particles' scores as out_scores_linear.png / out_scores_rank.png,\n               the colour function's misses as out_colour.png (per particle) and\n               out_colour_pixels.png (per pixel), and the colour-corrected\n               t = 1 frame as out_t1_corrected.png");
                 return Ok(());
             }
             _ => args.push(a),
         }
     }
     if let Some(out) = snapshot {
-        if let Err(e) = headless(&args, &out) {
+        if let Err(e) = headless(&args, &out, preset) {
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -59,6 +62,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = App::default();
+            if preset {
+                app.apply_preset();
+            }
             for (k, path) in args.iter().take(2).enumerate() {
                 app.slots[k].path = path.clone();
                 app.load(k, &cc.egui_ctx);
@@ -97,7 +103,48 @@ enum View {
     Scores,
     /// Every particle grey by how far the colour function misses its patch colour.
     Colour,
+    /// Every particle grey by one of the relaxation's warning signals (higher = more
+    /// suspicious), flagged ones optionally red.
+    Signals,
 }
+
+/// What the signal view shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SignalSel {
+    Sig(Sig),
+    /// The flagged particles only.
+    Flagged,
+}
+
+impl SignalSel {
+    fn label(self) -> String {
+        match self {
+            SignalSel::Sig(s) => s.name().to_string(),
+            SignalSel::Flagged => "flagged".to_string(),
+        }
+    }
+    fn index(self) -> u64 {
+        match self {
+            SignalSel::Sig(s) => Sig::ALL.iter().position(|x| *x == s).unwrap() as u64,
+            SignalSel::Flagged => 99,
+        }
+    }
+}
+
+/// Signal values (higher = more suspicious; textures are negated so) for the view.
+struct SignalVals {
+    key: (SignalSel, u64),
+    vals: Vec<f32>,
+    stats: Option<Stats>,
+}
+
+/// The run's flagging rule as typed, and whether it parses.
+fn parse_rule(text: &str) -> Result<Rule, String> {
+    text.parse::<Rule>()
+}
+
+/// Colour of flagged particles in the signal view.
+const FLAGGED: Color32 = Color32::from_rgb(230, 50, 40);
 
 /// The colour function fitted to one map's patches or pixels, and each one's miss.
 struct ColourState {
@@ -115,6 +162,10 @@ struct App {
     settings: Settings,
     robust_value: f32,
     edge_value: f32,
+    robust2_value: f32,
+    /// The flagging rule as typed, and its parse error.
+    rule_text: String,
+    rule_error: Option<String>,
 
     rx: Option<Receiver<Msg>>,
     cancel: Arc<AtomicBool>,
@@ -166,10 +217,21 @@ struct App {
     score_version: [u64; 3],
     score_tex: Option<TextureHandle>,
     /// What the particle-view texture shows: t, view, map, norm, model, data version, per
-    /// pixel, point size, fill gaps.
-    score_key: Option<(f32, View, MapKind, Norm, Model, u64, bool, usize, bool)>,
+    /// pixel, point size, fill gaps, selected signal, flagged in red, flagged hidden.
+    score_key: Option<(f32, View, MapKind, Norm, Model, u64, bool, usize, bool, u64, bool, bool)>,
     /// The particle drawn at each pixel of the score frame.
     score_ids: Vec<u32>,
+
+    /// The latest per-particle signals of the relaxed map, bumped version.
+    signals: Option<Arc<SignalData>>,
+    signal_version: u64,
+    signal_sel: SignalSel,
+    signal_norm: Norm,
+    signal_vals: Option<SignalVals>,
+    /// Draw flagged particles red in the particle views.
+    highlight_flagged: bool,
+    /// Leave flagged particles out of the relaxed map (morph, mesh, score view).
+    hide_flagged: bool,
 }
 
 impl Default for App {
@@ -179,6 +241,9 @@ impl Default for App {
             settings: Settings::default(),
             robust_value: Params::default().robust.unwrap_or(2.0),
             edge_value: 0.1,
+            robust2_value: 2.0,
+            rule_text: worker::DEFAULT_RULE.to_string(),
+            rule_error: None,
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             running: false,
@@ -219,6 +284,13 @@ impl Default for App {
             score_tex: None,
             score_key: None,
             score_ids: Vec::new(),
+            signals: None,
+            signal_version: 0,
+            signal_sel: SignalSel::Sig(Sig::ENorm),
+            signal_norm: Norm::Rank,
+            signal_vals: None,
+            highlight_flagged: true,
+            hide_flagged: true,
         }
     }
 }
@@ -260,17 +332,21 @@ fn prepare(i1: &RgbaImage, i2: &RgbaImage, log: &mut Vec<String>) -> Result<(Arc
 }
 
 /// `--snapshot`: the GUI's worker and renderer without a window.
-fn headless(args: &[String], out: &str) -> Result<(), String> {
+fn headless(args: &[String], out: &str, preset: bool) -> Result<(), String> {
     let [a, b] = args else { return Err("--snapshot needs two photos".into()) };
     let (i1, i2) = (load_image(a)?, load_image(b)?);
     let mut log = Vec::new();
     let (p1, p2) = prepare(&i1, &i2, &mut log)?;
-    let settings = Settings::default();
+    let mut settings = Settings::default();
+    if preset {
+        worker::apply_preset(&mut settings);
+    }
     let key = SolveKey { photo1: a.clone(), photo2: b.clone(), quality: settings.quality, max_round_trip: settings.max_round_trip };
     let job = Job { photo1: p1, photo2: p2, key, settings, reuse: None };
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || worker::run(job, tx, egui::Context::default(), Arc::new(AtomicBool::new(false))));
     let (mut solved, mut pos, mut relaxed_scores, mut relaxed_patches) = (None, None, None, None);
+    let mut signals: Option<Arc<SignalData>> = None;
     for m in rx {
         match m {
             Msg::Patches(kind, p) => {
@@ -295,14 +371,43 @@ fn headless(args: &[String], out: &str) -> Result<(), String> {
                 pos = Some(p);
             }
             Msg::Done { secs } => println!("relaxation {secs:.2} s"),
+            Msg::Signals(sd) => signals = Some(sd),
             Msg::Progress(_) | Msg::Cancelled => {}
         }
     }
     handle.join().map_err(|_| "worker panicked")?;
-    let (solved, pos) = (solved.ok_or("no pixelmap result")?, pos.ok_or("no relaxation")?);
+    let (solved, mut pos) = (solved.ok_or("no pixelmap result")?, pos.ok_or("no relaxation")?);
+    let stem = out.strip_suffix(".png").unwrap_or(out);
+    if let Some(sd) = &signals {
+        let inp = sd.inputs();
+        let v: Vec<f32> = (0..sd.diags.len()).map(|i| suspect::value(Sig::ENorm, &inp, i)).collect();
+        let st = Stats::new(&v);
+        let (gw, _) = solved.off.grid_dimensions();
+        let (mut img, ids) = scores::render(&v, st.as_ref(), &pos, gw, solved.off.grid_cell_size(), solved.off.dimensions(), 0.0, Norm::Rank);
+        if let Some(f) = &sd.flags {
+            println!("flagged {} of {} particles", f.iter().filter(|x| **x).count(), f.len());
+            for (px, &id) in img.pixels.iter_mut().zip(&ids) {
+                if id != u32::MAX && f[id as usize] {
+                    *px = FLAGGED;
+                }
+            }
+            for (p, &fl) in pos.iter_mut().zip(f) {
+                if fl {
+                    *p = [f32::NAN; 2];
+                }
+            }
+        }
+        let [w, h] = img.size;
+        let mut rgb = image::RgbImage::new(w as u32, h as u32);
+        for (i, c) in img.pixels.iter().enumerate() {
+            rgb.put_pixel((i % w) as u32, (i / w) as u32, image::Rgb([c.r(), c.g(), c.b()]));
+        }
+        let path = format!("{stem}_signals.png");
+        rgb.save(&path).map_err(|e| e.to_string())?;
+        println!("saved {path}");
+    }
     let morph = Morph::new(&with_positions(&solved.off, &pos));
     println!("working size {}×{}, answered {:.1}%", morph.w, morph.h, 100.0 * morph.coverage);
-    let stem = out.strip_suffix(".png").unwrap_or(out);
     if let Some(sc) = relaxed_scores {
         let st = Stats::new(&sc);
         let (gw, _) = solved.off.grid_dimensions();
@@ -522,7 +627,9 @@ impl App {
         self.scores[MapKind::Relaxed as usize] = None;
         self.patches[MapKind::Relaxed as usize] = None;
         self.relaxed = None;
-        self.rounds = (0, self.settings.p.outer);
+        self.signals = None;
+        self.signal_vals = None;
+        self.rounds = (0, 0);
         self.morph_dirty = true;
         let job = Job { photo1: p1, photo2: p2, key, settings: self.settings.clone(), reuse };
         let (tx, rx) = mpsc::channel();
@@ -557,11 +664,11 @@ impl App {
                     self.solved = Some((s, k));
                     self.morph_dirty = true;
                 }
-                Msg::Round { k, of, r, pos, weights } => {
+                Msg::Round { k, of, phase, r, pos, weights } => {
                     self.rounds = (k, of);
                     if k > 0 {
                         self.log.push(format!(
-                            "round {k}/{of}: {} steps, E_data {:.2}, E_spring {:.3}, broken {:.1}%, {:.2} s",
+                            "round {k}/{of} ({phase}): {} steps, E_data {:.2}, E_spring {:.3}, broken {:.1}%, {:.2} s",
                             r.steps,
                             r.e_data,
                             r.e_spring,
@@ -571,6 +678,14 @@ impl App {
                     }
                     self.relaxed = Some((pos, weights));
                     if self.kind == MapKind::Relaxed {
+                        self.morph_dirty = true;
+                    }
+                }
+                Msg::Signals(sd) => {
+                    let flagged = sd.flags.is_some();
+                    self.signals = Some(sd);
+                    self.signal_version += 1;
+                    if flagged && self.hide_flagged && self.kind == MapKind::Relaxed {
                         self.morph_dirty = true;
                     }
                 }
@@ -602,8 +717,37 @@ impl App {
         Some(match self.kind {
             MapKind::Off => s.off.clone(),
             MapKind::Plain => s.plain.clone(),
-            MapKind::Relaxed => with_positions(&s.off, &self.relaxed.as_ref()?.0),
+            MapKind::Relaxed => with_positions(&s.off, &self.relaxed_positions(self.hide_flagged)?),
         })
+    }
+
+    /// The flagged particles of the last run, if it flagged.
+    fn flags(&self) -> Option<&[bool]> {
+        self.signals.as_ref()?.flags.as_deref()
+    }
+
+    /// The relaxed positions, the flagged ones `NaN` if `masked`.
+    fn relaxed_positions(&self, masked: bool) -> Option<Vec<[f32; 2]>> {
+        let mut pos = self.relaxed.as_ref()?.0.clone();
+        if masked {
+            if let Some(f) = self.flags() {
+                for (p, &fl) in pos.iter_mut().zip(f) {
+                    if fl {
+                        *p = [f32::NAN; 2];
+                    }
+                }
+            }
+        }
+        Some(pos)
+    }
+
+    /// The stiff → cut → soft preset, in the settings and the controls showing them.
+    fn apply_preset(&mut self) {
+        worker::apply_preset(&mut self.settings);
+        self.robust_value = self.settings.p.robust.unwrap_or(2.0);
+        self.robust2_value = self.settings.stage2.robust.unwrap_or(2.0);
+        self.rule_text = worker::DEFAULT_RULE.to_string();
+        self.rule_error = None;
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
@@ -716,12 +860,70 @@ impl App {
                 *st = Settings::default();
                 (st.quality, st.max_round_trip) = q;
                 self.robust_value = st.p.robust.unwrap_or(2.0);
+                self.robust2_value = st.stage2.robust.unwrap_or(2.0);
+                self.rule_text = worker::DEFAULT_RULE.to_string();
+                self.rule_error = None;
             }
         });
+
+        egui::CollapsingHeader::new("Flag suspicious particles").default_open(true).show(ui, |ui| {
+            ui.checkbox(&mut st.flag.on, "after the main rounds: flag, cut loose, settle the rest")
+                .on_hover_text("Flagged particles lose their data force and their springs to the others (so they stop tugging their neighbours), then the rest settles again. With 'hide flagged' (view) they are left out of the map: unanswered, like pixelmap's holes.");
+            ui.add_enabled_ui(st.flag.on, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("rule");
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.rule_text).desired_width(190.0).font(egui::TextStyle::Monospace));
+                    if r.changed() {
+                        match parse_rule(&self.rule_text) {
+                            Ok(rule) => {
+                                st.flag.rule = rule;
+                                self.rule_error = None;
+                            }
+                            Err(e) => self.rule_error = Some(e),
+                        }
+                    }
+                    r.on_hover_text(format!(
+                        "A particle is flagged when any comma-separated term holds; a term is conditions joined by &, like sig>0.3. Optional dilate=N grows the flagged set. Particles whose patch has left photo2 are always flagged.\n\nThe benchmark winner: {} (inside pixelmap's holes and a bad texture-normalised score).\n\nSignals: {}",
+                        worker::DEFAULT_RULE,
+                        Sig::ALL.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ")
+                    ));
+                });
+                if let Some(e) = &self.rule_error {
+                    ui.colored_label(Color32::LIGHT_RED, e);
+                }
+                egui::Grid::new("flag").num_columns(2).show(ui, |ui| {
+                    row(ui, "rounds after the cut", &mut st.flag.cut_outer, 0..=100, false, "Settle / plastic-update rounds of the others once the flagged particles are cut loose. 0: flag only.");
+                });
+            });
+        });
+
+        egui::CollapsingHeader::new("Second stage").default_open(true).show(ui, |ui| {
+            ui.checkbox(&mut st.stage2.on, "then relax again, softer")
+                .on_hover_text("A second relaxation started from the first one's result, its rest offsets reset to that shape. A stiff, hardly robust first stage fills holes and irons out jitter; a soft robust second stage lets sharp corners and motion edges come back.");
+            ui.add_enabled_ui(st.stage2.on, |ui| {
+                egui::Grid::new("stage2").num_columns(2).show(ui, |ui| {
+                    row(ui, "k", &mut st.stage2.k, 0.0..=10.0, true, "Spring constant of the second stage. 0.1 scored best on kitti/sintel, 0.3 on hpatches/eth3d.");
+                    let tip = "Robust spring scale of the second stage (px); small lets springs break at motion edges.";
+                    let mut on = st.stage2.robust.is_some();
+                    ui.checkbox(&mut on, "robust springs σ (px)").on_hover_text(tip);
+                    ui.add_enabled(on, egui::Slider::new(&mut self.robust2_value, 0.25..=20.0).logarithmic(true)).on_hover_text(tip);
+                    st.stage2.robust = on.then_some(self.robust2_value);
+                    ui.end_row();
+                    row(ui, "rounds", &mut st.stage2.outer, 1..=200, true, "Rounds of the second stage.");
+                });
+            });
+        });
+        if ui.button("Preset: stiff → cut → soft").on_hover_text(format!(
+            "k 10, robust 20 for the main stage; flag '{}', cut, 8 rounds; second stage k 0.3, robust 2, 16 rounds. The best combination in the benchmarks (spring_lab remedy2.sh).",
+            worker::DEFAULT_RULE
+        )).clicked() {
+            self.apply_preset();
+        }
         ui.separator();
         ui.horizontal(|ui| {
             let ready = self.slots[0].img.is_some() && self.slots[1].img.is_some();
-            if ui.add_enabled(!self.running && ready, egui::Button::new("▶ Run")).clicked() {
+            let rule_ok = !(self.settings.flag.on && self.rule_error.is_some());
+            if ui.add_enabled(!self.running && ready && rule_ok, egui::Button::new("▶ Run")).clicked() {
                 self.start(&ctx);
             }
             if ui.add_enabled(self.running, egui::Button::new("■ Cancel")).clicked() {
@@ -744,9 +946,31 @@ impl App {
             ui.selectable_value(&mut self.show, View::Colour, "Colour prediction").on_hover_text(
                 "Every particle as a square, grey by how far the colour function misses its patch: |f(mean colour in photo1) − mean colour in photo2 where it sits|. Black = predicted perfectly, white = totally wrong (by default: at or beyond the fit's outlier cutoff), blue = no patch.",
             );
+            ui.selectable_value(&mut self.show, View::Signals, "Particle signals").on_hover_text(
+                "The relaxed map's particles grey by a warning signal computed at the end of the run (higher = more suspicious, white), flagged particles red. Shows every particle, hidden or not.",
+            );
             ui.separator();
             match self.show {
                 View::Morph => {}
+                View::Signals => {
+                    egui::ComboBox::from_id_salt("signal").selected_text(self.signal_sel.label()).show_ui(ui, |ui| {
+                        for s in Sig::ALL {
+                            ui.selectable_value(&mut self.signal_sel, SignalSel::Sig(s), s.name()).on_hover_text(s.describe());
+                        }
+                        ui.selectable_value(&mut self.signal_sel, SignalSel::Flagged, "flagged").on_hover_text("White: flagged by the run's rule (when flagging was on).");
+                    })
+                    .response
+                    .on_hover_text(match self.signal_sel {
+                        SignalSel::Sig(s) => s.describe(),
+                        SignalSel::Flagged => "The particles the run's rule flagged.",
+                    });
+                    egui::ComboBox::from_id_salt("snorm").selected_text(self.signal_norm.label()).show_ui(ui, |ui| {
+                        for n in [Norm::Rank, Norm::Linear, Norm::Log] {
+                            ui.selectable_value(&mut self.signal_norm, n, n.label());
+                        }
+                    });
+                    ui.checkbox(&mut self.highlight_flagged, "flagged in red");
+                }
                 View::Scores => {
                     egui::ComboBox::from_id_salt("norm").selected_text(self.norm.label()).show_ui(ui, |ui| {
                         for n in [Norm::Linear, Norm::Rank, Norm::Log] {
@@ -766,7 +990,7 @@ impl App {
                     .on_hover_text("Perfect → outlier cutoff: black = no miss, white = a miss the robust fit treats as an outlier (no weight). Linear: black = no miss, white = the worst miss. Rank / logarithmic: from the best to the worst particle.");
                 }
             }
-            if self.show != View::Scores {
+            if matches!(self.show, View::Morph | View::Colour) {
                 ui.label("colour function");
                 egui::ComboBox::from_id_salt("cmodel")
                     .selected_text(model_label(self.colour_model))
@@ -798,6 +1022,14 @@ impl App {
                     self.morph_dirty = true;
                 }
             }
+            if ui
+                .checkbox(&mut self.hide_flagged, "hide flagged")
+                .on_hover_text("Leave the particles the run flagged out of the relaxed map: unanswered, like pixelmap's holes.")
+                .changed()
+                && self.kind == MapKind::Relaxed
+            {
+                self.morph_dirty = true;
+            }
             ui.separator();
             ui.checkbox(&mut self.blend, "cross-fade colours to photo2")
                 .on_hover_text("Off: every point keeps photo1's colour. On: its colour fades to photo2's at its match as t goes to 1.");
@@ -822,6 +1054,7 @@ impl App {
                     View::Morph => "morph.png",
                     View::Scores => "scores.png",
                     View::Colour => "colour.png",
+                    View::Signals => "signals.png",
                 };
                 if let Some(path) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name(name).save_file() {
                     match self.save_frame(&path.display().to_string(), self.t) {
@@ -973,7 +1206,7 @@ impl App {
         let (s, _) = self.solved.as_ref()?;
         let (gw, gh) = s.off.grid_dimensions();
         match self.kind {
-            MapKind::Relaxed => self.relaxed.as_ref().map(|(p, _)| p.clone()),
+            MapKind::Relaxed => self.relaxed_positions(self.hide_flagged && self.show != View::Signals),
             MapKind::Off | MapKind::Plain => {
                 let m = if self.kind == MapKind::Off { &s.off } else { &s.plain };
                 Some(
@@ -1035,6 +1268,10 @@ impl App {
     /// particle view greys by.
     fn particle_values(&self) -> Option<(&[f32], Option<&Stats>, Norm)> {
         match self.show {
+            View::Signals => {
+                let s = self.signal_vals.as_ref()?;
+                Some((&s.vals, s.stats.as_ref(), self.signal_norm))
+            }
             View::Colour => {
                 let c = self.colour.as_ref()?;
                 Some((&c.miss, c.stats.as_ref(), self.colour_norm))
@@ -1046,10 +1283,38 @@ impl App {
         }
     }
 
+    /// Brings `self.signal_vals` up to date with the selected signal and the latest signals.
+    fn ensure_signals(&mut self) {
+        let key = (self.signal_sel, self.signal_version);
+        if self.signal_vals.as_ref().is_some_and(|v| v.key == key) {
+            return;
+        }
+        let Some(sd) = &self.signals else {
+            self.signal_vals = None;
+            return;
+        };
+        let inp = sd.inputs();
+        let n = sd.diags.len();
+        let vals: Vec<f32> = match self.signal_sel {
+            SignalSel::Flagged => match &sd.flags {
+                Some(f) => f.iter().map(|&v| v as u8 as f32).collect(),
+                None => vec![f32::NAN; n],
+            },
+            // Textures negated, so that higher is always more suspicious.
+            SignalSel::Sig(s @ (Sig::Tex1 | Sig::LamMin)) => (0..n).map(|i| -suspect::value(s, &inp, i)).collect(),
+            SignalSel::Sig(s) => (0..n).map(|i| suspect::value(s, &inp, i)).collect(),
+        };
+        let stats = Stats::new(&vals);
+        self.signal_vals = Some(SignalVals { key, vals, stats });
+    }
+
     /// The particle-view frame of the selected map at `t`, and the particle at each pixel.
     fn particle_image(&mut self, t: f32) -> Option<(egui::ColorImage, Vec<u32>)> {
         if self.show == View::Colour {
             self.ensure_colour();
+        }
+        if self.show == View::Signals {
+            self.ensure_signals();
         }
         let (s, _) = self.solved.as_ref()?;
         let pos = self.positions()?;
@@ -1065,7 +1330,17 @@ impl App {
             });
             return Some((img, ids));
         }
-        Some(scores::render(vals, st, &pos, gw, cell, dims, t, norm))
+        let (mut img, ids) = scores::render(vals, st, &pos, gw, cell, dims, t, norm);
+        if self.show == View::Signals && self.highlight_flagged {
+            if let Some(f) = self.flags() {
+                for (px, &id) in img.pixels.iter_mut().zip(&ids) {
+                    if id != u32::MAX && f[id as usize] {
+                        *px = FLAGGED;
+                    }
+                }
+            }
+        }
+        Some((img, ids))
     }
 
     /// The legend: a black-to-white bar between two labels, and the no-value swatch.
@@ -1093,10 +1368,22 @@ impl App {
         if view == View::Colour {
             self.ensure_colour();
         }
+        if view == View::Signals {
+            if kind != MapKind::Relaxed {
+                ui.add_space(20.0);
+                ui.label("The signals are the relaxation's own: pick the relaxed map above.");
+                return;
+            }
+            self.ensure_signals();
+        }
         let round = if kind == MapKind::Relaxed { format!("  (round {}/{})", self.rounds.0, self.rounds.1) } else { String::new() };
         let Some((vals, stats, norm)) = self.particle_values() else {
             ui.add_space(20.0);
-            ui.label("Nothing for this map yet — the particles' patches arrive with the run.");
+            ui.label(if view == View::Signals {
+                "No signals yet — they are computed when a run ends (and when it flags)."
+            } else {
+                "Nothing for this map yet — the particles' patches arrive with the run."
+            });
             return;
         };
         // Header: statistics and the legend.
@@ -1140,6 +1427,41 @@ impl App {
                     Self::legend(ui, black, &white, if self.colour_pixels { "match outside photo2" } else { "no patch" });
                 });
             }
+            View::Signals => {
+                let flagged = self.flags().map(|f| f.iter().filter(|v| **v).count());
+                ui.horizontal(|ui| {
+                    if let SignalSel::Sig(s) = self.signal_sel {
+                        ui.label(egui::RichText::new(s.name()).monospace().strong());
+                        ui.small(s.describe());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if let Some(st) = stats {
+                        let neg = matches!(self.signal_sel, SignalSel::Sig(Sig::Tex1 | Sig::LamMin));
+                        let v = |x: f32| if neg { -x } else { x };
+                        ui.small(format!(
+                            "{} of {} particles — median {:.4}, {} {:.4}",
+                            st.scored,
+                            vals.len(),
+                            v(st.median),
+                            if neg { "lowest" } else { "highest" },
+                            v(st.max)
+                        ));
+                    }
+                    match flagged {
+                        Some(n) => ui.small(format!(";  flagged {n} ({:.1}%)", 100.0 * n as f64 / vals.len().max(1) as f64)),
+                        None => ui.small(";  no flagging in this run"),
+                    };
+                    ui.small(format!("  (at round {}/{})", self.rounds.0, self.rounds.1));
+                    ui.separator();
+                    Self::legend(ui, "least suspicious", "most suspicious", "no value (patch outside photo2)");
+                    if self.highlight_flagged && flagged.is_some() {
+                        let (sw, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(sw, 0.0, FLAGGED);
+                        ui.small("flagged");
+                    }
+                });
+            }
             _ => {
                 ui.horizontal(|ui| {
                     match stats {
@@ -1164,8 +1486,28 @@ impl App {
         }
 
         let pixels = view == View::Colour && self.colour_pixels;
-        let version = if pixels { self.morph_version } else { self.score_version[kind as usize] };
-        let key = (self.t, view, kind, norm, self.colour_model, version, pixels, self.point, self.fill_gaps);
+        let version = if pixels {
+            self.morph_version
+        } else if view == View::Signals {
+            self.signal_version
+        } else {
+            self.score_version[kind as usize]
+        };
+        let sel = if view == View::Signals { self.signal_sel.index() } else { u64::MAX };
+        let key = (
+            self.t,
+            view,
+            kind,
+            norm,
+            self.colour_model,
+            version,
+            pixels,
+            self.point,
+            self.fill_gaps,
+            sel,
+            self.highlight_flagged,
+            self.hide_flagged,
+        );
         if self.score_key != Some(key) || self.score_tex.is_none() {
             let Some((img, ids)) = self.particle_image(self.t) else { return };
             match &mut self.score_tex {
@@ -1189,6 +1531,8 @@ impl App {
         let colour = self.colour.as_ref().filter(|_| view == View::Colour);
         let patches = self.patches[kind as usize].as_deref();
         let morph = self.morph.as_ref().filter(|_| pixels);
+        let flags = self.flags();
+        let signal_sel = self.signal_sel;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             let (resp, painter) = ui.allocate_painter(Vec2::new(w as f32 * zoom, h as f32 * zoom), Sense::hover());
             let rect = resp.rect;
@@ -1206,6 +1550,24 @@ impl App {
                 let lv = |c: [f32; 3]| format!("({:.0}, {:.0}, {:.0})", 255.0 * c[0], 255.0 * c[1], 255.0 * c[2]);
                 let text = if id == u32::MAX {
                     format!("({x}, {y}) working px: {}", if pixels { "no pixel lands here" } else { "no particle" })
+                } else if view == View::Signals {
+                    let i = id as usize;
+                    let v = vals[i];
+                    let fl = flags.is_some_and(|f| f[i]);
+                    let neg = matches!(signal_sel, SignalSel::Sig(Sig::Tex1 | Sig::LamMin));
+                    let shown = if neg { -v } else { v };
+                    format!(
+                        "particle ({}, {}): {} = {}{}{}",
+                        i % gw,
+                        i / gw,
+                        signal_sel.label(),
+                        if v.is_finite() { format!("{shown:.4}") } else { "none (patch outside photo2)".into() },
+                        match stats {
+                            Some(st) if v.is_finite() => format!("\n{:.1}% of particles are less suspicious", 100.0 * st.percentile(v)),
+                            _ => String::new(),
+                        },
+                        if fl { "\nflagged" } else { "" }
+                    )
                 } else if let (Some(m), Some(st), Some(c)) = (morph, stats, colour) {
                     let i = id as usize;
                     let v = vals[i];
@@ -1274,7 +1636,9 @@ impl App {
         };
         let colour = |i: usize, d: usize| {
             let w = weights.map_or(1.0, |w| w[i][d]);
-            if w >= 0.5 {
+            if w.is_nan() {
+                Color32::TRANSPARENT
+            } else if w >= 0.5 {
                 Color32::from_rgba_unmultiplied(60, 230, 60, 170)
             } else if w >= 0.25 {
                 Color32::from_rgba_unmultiplied(240, 220, 40, 200)
@@ -1288,7 +1652,7 @@ impl App {
         for gy in (0..gh).step_by(step) {
             for gx in 0..gw.saturating_sub(1) {
                 let (a, b) = (gy * gw + gx, gy * gw + gx + 1);
-                if ok(a) && ok(b) {
+                if ok(a) && ok(b) && colour(a, 0) != Color32::TRANSPARENT {
                     out.push((at(a), at(b), colour(a, 0)));
                 }
             }
@@ -1296,7 +1660,7 @@ impl App {
         for gx in (0..gw).step_by(step) {
             for gy in 0..gh.saturating_sub(1) {
                 let (a, b) = (gy * gw + gx, (gy + 1) * gw + gx);
-                if ok(a) && ok(b) {
+                if ok(a) && ok(b) && colour(a, 1) != Color32::TRANSPARENT {
                     out.push((at(a), at(b), colour(a, 1)));
                 }
             }
@@ -1331,7 +1695,12 @@ fn describe(s: &Settings) -> String {
         p.radius,
         s.blur,
         s.exact_gradient
-    )
+    ) + &if s.flag.on { format!(" | flag {:?}, +{} rounds", s.flag.rule, s.flag.cut_outer) } else { String::new() }
+        + &if s.stage2.on {
+            format!(" | stage 2: k {:.3}, robust {}, {} rounds", s.stage2.k, o(s.stage2.robust), s.stage2.outer)
+        } else {
+            String::new()
+        }
 }
 
 impl eframe::App for App {

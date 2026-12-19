@@ -1,4 +1,5 @@
 .idea/
+.openidea/
 rust/target
 python/.idea
 

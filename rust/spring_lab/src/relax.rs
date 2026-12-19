@@ -277,6 +277,29 @@ impl<'a> System<'a> {
         sys
     }
 
+    /// The owner of the live spring `d` that ends at `i`.
+    #[inline]
+    fn back(&self, i: usize, d: usize) -> Option<usize> {
+        back_neighbour(self.gw, self.gh, i, d).filter(|&a| self.has[a][d])
+    }
+
+    /// Takes the `flag`ged particles out: no data force, and no springs between them and
+    /// the rest (springs among flagged particles stay, so they move as a sheet).
+    pub fn cut(&mut self, flag: &[bool]) {
+        for i in 0..self.pos.len() {
+            if flag[i] {
+                self.data_w[i] = 0.0;
+            }
+            for d in 0..4 {
+                if let Some(b) = neighbour(self.gw, self.gh, i, d) {
+                    if flag[i] != flag[b] {
+                        self.has[i][d] = false;
+                    }
+                }
+            }
+        }
+    }
+
     #[inline]
     fn node_xy(&self, i: usize) -> (i32, i32) {
         ((i % self.gw) as i32 * self.cell, (i / self.gw) as i32 * self.cell)
@@ -356,7 +379,7 @@ impl<'a> System<'a> {
                 f = add(f, fs);
                 m += s;
             }
-            if let Some(a) = back_neighbour(self.gw, self.gh, i, d) {
+            if let Some(a) = self.back(i, d) {
                 let (fs, s) = self.spring(a, d, pos);
                 f = sub(f, fs);
                 m += s;
@@ -450,7 +473,7 @@ impl<'a> System<'a> {
                         let w = self.robust_w(self.strain(i, d, pos).1);
                         acc(dg, sub(pos[j], pos[i]), w);
                     }
-                    if let Some(j) = back_neighbour(self.gw, self.gh, i, d) {
+                    if let Some(j) = self.back(i, d) {
                         let w = self.robust_w(self.strain(j, d, pos).1);
                         acc([-dg[0], -dg[1]], sub(pos[j], pos[i]), w);
                     }
@@ -630,6 +653,68 @@ impl<'a> System<'a> {
             .collect()
     }
 
+    /// Per-particle warning signals at the current state, for `spring_lab --diagnose`.
+    /// `search`: half-width (working px) of the brute-force search for the particle's own
+    /// best score around where it sits.
+    pub fn diagnostics(&self, search: i32) -> Vec<NodeDiag> {
+        let k = self.k_abs.max(1e-12);
+        (0..self.pos.len())
+            .into_par_iter()
+            .map(|i| {
+                let (gx, gy) = self.node_xy(i);
+                let p = self.pos[i];
+                let j = self.jac[i];
+                let mut out = NodeDiag::default();
+                let (fs, _) = self.spring_force(i, &self.pos);
+                out.f_spring = norm(fs) / k;
+                let mut nsp = 0;
+                for d in 0..4 {
+                    let mut one = |a: usize| {
+                        let e = self.strain(a, d, &self.pos).1;
+                        out.strain_sum += e;
+                        out.strain_max = out.strain_max.max(e);
+                        out.broken += (self.robust_w(e) < 0.25) as u8;
+                        nsp += 1;
+                    };
+                    if self.has[i][d] {
+                        one(i);
+                    }
+                    if let Some(a) = self.back(i, d) {
+                        one(a);
+                    }
+                }
+                out.strain_sum /= nsp.max(1) as f32;
+                let s = patch_stats(self.f1, self.f2, &self.disc, self.min_samples, gx, gy, p, j);
+                let Some(s) = s else { return out };
+                let d = self.data_at(i, p, j);
+                out.valid = d.valid;
+                out.e = s.e;
+                out.v1 = s.v1;
+                out.v2 = s.v2;
+                out.lam_min = lam_min(d.h);
+                out.lam_max = lam_max(d.h);
+                out.f_data = norm(d.f) / k;
+                let mut best = (s.e, [0.0f32; 2]);
+                for dy in -search..=search {
+                    for dx in -search..=search {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let q = [p[0] + dx as f32, p[1] + dy as f32];
+                        if let Some(t) = patch_stats(self.f1, self.f2, &self.disc, self.min_samples, gx, gy, q, j) {
+                            if t.e < best.0 {
+                                best = (t.e, [dx as f32, dy as f32]);
+                            }
+                        }
+                    }
+                }
+                out.pull = norm(best.1);
+                out.gain = if s.e > 0.0 { 1.0 - best.0 / s.e } else { 0.0 };
+                out
+            })
+            .collect()
+    }
+
     /// Settles, then updates rest offsets and Jacobians, `outer` times.
     pub fn run(&mut self, mut log: impl FnMut(usize, &Round)) -> Vec<Round> {
         let mut rounds = Vec::new();
@@ -733,6 +818,88 @@ j: [f32; 4],
     Data { f: [f[0] * s, f[1] * s], h: [h[0] * s, h[1] * s, h[2] * s], e, valid: true }
 }
 
+
+/// Per-particle warning signals; see [`System::diagnostics`].
+#[derive(Clone, Copy, Default, Debug)]
+pub struct NodeDiag {
+    /// The data term could be evaluated.
+    pub valid: bool,
+    /// The score, and the summed per-channel variance of the disc in photo1 and of its
+    /// image in photo2 (texture).
+    pub e: f32,
+    pub v1: f32,
+    pub v2: f32,
+    /// Eigenvalues of the data stiffness `H`.
+    pub lam_min: f32,
+    pub lam_max: f32,
+    /// |data force| and |net spring force|, divided by the spring constant: px of
+    /// equivalent stretch.
+    pub f_data: f32,
+    pub f_spring: f32,
+    /// Mean and largest strain of the particle's (up to 8) springs, px, and how many of
+    /// them are broken (robust weight below 0.25).
+    pub strain_sum: f32,
+    pub strain_max: f32,
+    pub broken: u8,
+    /// How far (px) the best score within the search window lies, and the relative score
+    /// drop there, `1 - e_best / e`.
+    pub pull: f32,
+    pub gain: f32,
+}
+
+/// Score and texture of one disc: `e` as in [`data_term`], plus the photo1 and photo2
+/// variances (summed over channels).
+#[derive(Clone, Copy, Debug)]
+pub struct PatchStats {
+    pub e: f32,
+    pub v1: f32,
+    pub v2: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn patch_stats(
+    f1: &Field1,
+    f2: &Field2,
+    disc: &[(i32, i32)],
+    min_samples: usize,
+    gx: i32,
+    gy: i32,
+    p: [f32; 2],
+    j: [f32; 4],
+) -> Option<PatchStats> {
+    let mut n = 0usize;
+    let (mut s1, mut s2, mut sd) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3]);
+    let (mut q1, mut q2, mut qd) = (0.0f32, 0.0f32, 0.0f32);
+    for &(dx, dy) in disc {
+        let Some(c1) = f1.at(gx + dx, gy + dy) else { continue };
+        let (ox, oy) = (dx as f32, dy as f32);
+        let Some(c2) = f2.sample(p[0] + j[0] * ox + j[1] * oy, p[1] + j[2] * ox + j[3] * oy) else { continue };
+        n += 1;
+        for c in 0..3 {
+            let d = c1[c] - c2[c];
+            s1[c] += c1[c];
+            s2[c] += c2[c];
+            sd[c] += d;
+            q1 += c1[c] * c1[c];
+            q2 += c2[c] * c2[c];
+            qd += d * d;
+        }
+    }
+    if n < min_samples {
+        return None;
+    }
+    let inv = 1.0 / n as f32;
+    let var = |q: f32, s: [f32; 3]| (q * inv - s.iter().map(|v| (v * inv).powi(2)).sum::<f32>()).max(0.0);
+    Some(PatchStats { e: var(qd, sd), v1: var(q1, s1), v2: var(q2, s2) })
+}
+
+#[inline]
+fn lam_min(h: [f32; 3]) -> f32 {
+    let tr = h[0] + h[2];
+    let det = h[0] * h[2] - h[1] * h[1];
+    let disc = (tr * tr * 0.25 - det).max(0.0).sqrt();
+    (tr * 0.5 - disc).max(0.0)
+}
 
 /// The disc of offsets a data term of radius `r` compares, and how many of them must land
 /// in both photos for it to count.
